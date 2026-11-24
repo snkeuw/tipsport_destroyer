@@ -1,0 +1,402 @@
+"""Automated anti-leakage invariance and domain sanity tests for Phase 3 features."""
+
+import pandas as pd
+
+from tennis_fair_pricer.config import FeaturesConfig
+from tennis_fair_pricer.data import clean_matches
+from tennis_fair_pricer.data.ingest import REQUIRED_RAW_COLUMNS
+from tennis_fair_pricer.features import build_feature_table
+
+
+def _raw_row(**overrides: object) -> dict[str, object]:
+    base: dict[str, object] = {col: None for col in REQUIRED_RAW_COLUMNS}
+    base.update(
+        {
+            "tourney_id": "2023-0500",
+            "tourney_name": "City Open",
+            "surface": "Hard",
+            "draw_size": 32,
+            "tourney_level": "500",
+            "indoor": "O",
+            "tourney_date": 20230301,
+            "match_num": 1,
+            "winner_id": "P1",
+            "winner_name": "Server One",
+            "winner_hand": "R",
+            "winner_ht": 193,
+            "winner_ioc": "USA",
+            "winner_age": 24.0,
+            "winner_rank": 10,
+            "winner_rank_points": 3000,
+            "loser_id": "P2",
+            "loser_name": "Returner Two",
+            "loser_hand": "R",
+            "loser_ht": 180,
+            "loser_ioc": "ESP",
+            "loser_age": 25.0,
+            "loser_rank": 15,
+            "loser_rank_points": 2500,
+            "score": "6-4 6-4",
+            "best_of": 3,
+            "round": "R32",
+            "minutes": 90,
+            "w_ace": 10,
+            "w_df": 2,
+            "w_svpt": 60,
+            "w_1stIn": 40,
+            "w_1stWon": 32,
+            "w_2ndWon": 11,
+            "w_SvGms": 10,
+            "w_bpSaved": 2,
+            "w_bpFaced": 3,
+            "l_ace": 4,
+            "l_df": 4,
+            "l_svpt": 60,
+            "l_1stIn": 38,
+            "l_1stWon": 26,
+            "l_2ndWon": 10,
+            "l_SvGms": 10,
+            "l_bpSaved": 3,
+            "l_bpFaced": 6,
+            "tour": "ATP",
+            "season_year": 2023,
+            "source_file": "2023.csv",
+        }
+    )
+    base.update(overrides)
+    return base
+
+
+def _build_multi_season_silver() -> pd.DataFrame:
+    rows = []
+    # 2022 tournament (4 matches)
+    for idx, (rnd, winner, loser) in enumerate(
+        [("R32", "P1", "P3"), ("R32", "P2", "P4"), ("QF", "P1", "P2"), ("F", "P1", "P4")],
+        start=1,
+    ):
+        rows.append(
+            _raw_row(
+                tourney_id="2022-0500",
+                tourney_date=20220301,
+                season_year=2022,
+                round=rnd,
+                match_num=idx,
+                winner_id=winner,
+                loser_id=loser,
+            )
+        )
+    # 2023 tournament (4 matches across rounds)
+    for idx, (rnd, winner, loser) in enumerate(
+        [("R32", "P1", "P2"), ("R32", "P3", "P4"), ("QF", "P1", "P3"), ("F", "P1", "P4")],
+        start=1,
+    ):
+        rows.append(
+            _raw_row(
+                tourney_id="2023-0500",
+                tourney_date=20230301,
+                season_year=2023,
+                round=rnd,
+                match_num=idx,
+                winner_id=winner,
+                loser_id=loser,
+            )
+        )
+    # 2024 tournament (4 matches)
+    for idx, (rnd, winner, loser) in enumerate(
+        [("R32", "P2", "P3"), ("R32", "P4", "P1"), ("QF", "P2", "P4"), ("F", "P2", "P1")],
+        start=1,
+    ):
+        rows.append(
+            _raw_row(
+                tourney_id="2024-0500",
+                tourney_date=20240301,
+                season_year=2024,
+                round=rnd,
+                match_num=idx,
+                winner_id=winner,
+                loser_id=loser,
+            )
+        )
+    return clean_matches(pd.DataFrame(rows))
+
+
+def _feature_cols(df: pd.DataFrame) -> list[str]:
+    return [c for c in df.columns if not c.startswith("target_")]
+
+
+def test_future_masking_invariance_exact() -> None:
+    """Mutating or appending future matches must change zero bits of earlier features."""
+    cfg = FeaturesConfig(
+        elo_initial=1500.0,
+        elo_k_base=32.0,
+        elo_surface_weight=0.5,
+        ewma_half_life_days=180.0,
+        eb_prior_strength_svpt=300.0,
+        court_speed_prior_matches=30,
+    )
+    silver_orig = _build_multi_season_silver()
+    feat_orig = build_feature_table(silver_orig, cfg)
+
+    cutoff = 6  # Mid-2023 tournament
+    silver_mut = silver_orig.copy()
+    # Mutate all future matches (> cutoff) drastically and flip winners
+    future_mask = silver_mut.index > cutoff
+    silver_mut.loc[future_mask, "w_ace"] = 45.0
+    silver_mut.loc[future_mask, "w_df"] = 20.0
+    silver_mut.loc[future_mask, "l_ace"] = 0.0
+    silver_mut.loc[future_mask, "w_ace_rate"] = 45.0 / 60.0
+    silver_mut.loc[future_mask, "l_ace_rate"] = 0.0
+    silver_mut.loc[future_mask, ["winner_id", "loser_id"]] = silver_mut.loc[
+        future_mask, ["loser_id", "winner_id"]
+    ].to_numpy()
+
+    # Append brand-new future matches in 2025
+    extra = clean_matches(
+        pd.DataFrame(
+            [
+                _raw_row(
+                    tourney_id="2025-0500",
+                    tourney_date=20250301,
+                    season_year=2025,
+                    match_num=99,
+                    w_ace=30,
+                    w_df=15,
+                )
+            ]
+        )
+    )
+    silver_mut = pd.concat([silver_mut, extra], ignore_index=True)
+    feat_mut = build_feature_table(silver_mut, cfg)
+
+    cols = _feature_cols(feat_orig)
+    pd.testing.assert_frame_equal(
+        feat_orig.iloc[: cutoff + 1][cols],
+        feat_mut.iloc[: cutoff + 1][cols],
+        check_exact=True,
+    )
+
+
+def test_same_tournament_round_anti_leakage_and_forward_flow() -> None:
+    """Later rounds (QF/F) must not leak into earlier rounds (R32), while R32 feeds QF."""
+    cfg = FeaturesConfig(
+        elo_initial=1500.0,
+        elo_k_base=32.0,
+        elo_surface_weight=0.5,
+        ewma_half_life_days=180.0,
+        eb_prior_strength_svpt=300.0,
+        court_speed_prior_matches=30,
+    )
+    silver_base = _build_multi_season_silver()
+    feat_base = build_feature_table(silver_base, cfg)
+
+    # Mutate QF & F in 2023 -> R32 in 2023 must remain bit-identical
+    silver_qf_mut = silver_base.copy()
+    mask_qf_f = (silver_qf_mut["tourney_id"] == "2023-0500") & (
+        silver_qf_mut["round"].isin(["QF", "F"])
+    )
+    silver_qf_mut.loc[mask_qf_f, "w_ace"] = 40.0
+    silver_qf_mut.loc[mask_qf_f, "w_ace_rate"] = 40.0 / 60.0
+    feat_qf_mut = build_feature_table(silver_qf_mut, cfg)
+
+    r32_2023_idx = feat_base.index[
+        (feat_base["tourney_id"] == "2023-0500") & (feat_base["round"] == "R32")
+    ]
+    cols = _feature_cols(feat_base)
+    pd.testing.assert_frame_equal(
+        feat_base.loc[r32_2023_idx, cols],
+        feat_qf_mut.loc[r32_2023_idx, cols],
+        check_exact=True,
+    )
+
+    # Mutate R32 in 2023 -> QF in 2023 MUST reflect higher same_tourney_ace_rate
+    silver_r32_mut = silver_base.copy()
+    mask_r32 = (silver_r32_mut["tourney_id"] == "2023-0500") & (
+        silver_r32_mut["round"] == "R32"
+    )
+    silver_r32_mut.loc[mask_r32, "w_ace"] = 35.0
+    silver_r32_mut.loc[mask_r32, "l_ace"] = 35.0
+    silver_r32_mut.loc[mask_r32, "w_ace_rate"] = 35.0 / 60.0
+    silver_r32_mut.loc[mask_r32, "l_ace_rate"] = 35.0 / 60.0
+    feat_r32_mut = build_feature_table(silver_r32_mut, cfg)
+
+    qf_2023_idx = feat_base.index[
+        (feat_base["tourney_id"] == "2023-0500") & (feat_base["round"] == "QF")
+    ]
+    assert (
+        feat_r32_mut.loc[qf_2023_idx, "same_tourney_ace_rate"].iloc[0]
+        > feat_base.loc[qf_2023_idx, "same_tourney_ace_rate"].iloc[0]
+    )
+
+
+def test_target_symmetrization_is_balanced_and_deterministic() -> None:
+    """Deterministic A/B orientation yields both 0 and 1 wins and identical reruns."""
+    cfg = FeaturesConfig(
+        elo_initial=1500.0,
+        elo_k_base=32.0,
+        elo_surface_weight=0.5,
+        ewma_half_life_days=180.0,
+        eb_prior_strength_svpt=300.0,
+        court_speed_prior_matches=30,
+    )
+    rows = [
+        _raw_row(tourney_id="2024-0001", match_num=i, tourney_date=20240101 + i)
+        for i in range(1, 31)
+    ]
+    silver = clean_matches(pd.DataFrame(rows))
+    f1 = build_feature_table(silver, cfg)
+    f2 = build_feature_table(silver, cfg)
+
+    pd.testing.assert_frame_equal(f1, f2, check_exact=True)
+    win_rate = f1["target_a_won"].mean()
+    assert 0.25 <= win_rate <= 0.75
+
+
+def test_cold_start_and_returner_matchup_effect() -> None:
+    """Unseen players receive finite priors; facing an elite returner lowers ace matchup."""
+    cfg = FeaturesConfig(
+        elo_initial=1500.0,
+        elo_k_base=32.0,
+        elo_surface_weight=0.5,
+        ewma_half_life_days=180.0,
+        eb_prior_strength_svpt=300.0,
+        court_speed_prior_matches=30,
+    )
+    # Build history: ELITE_RET concedes 0 aces; WEAK_RET concedes 18 aces per match
+    history = []
+    for i in range(1, 8):
+        history.append(
+            _raw_row(
+                tourney_id=f"2024-010{i}",
+                tourney_date=20240101 + i,
+                match_num=1,
+                winner_id="ELITE_RET",
+                loser_id=f"OPP_E_{i}",
+                l_ace=0,
+                l_svpt=60,
+            )
+        )
+        history.append(
+            _raw_row(
+                tourney_id=f"2024-020{i}",
+                tourney_date=20240101 + i,
+                match_num=2,
+                winner_id="WEAK_RET",
+                loser_id=f"OPP_W_{i}",
+                l_ace=18,
+                l_svpt=60,
+            )
+        )
+    # Target matches on same day with SRV vs ELITE_RET and SRV vs WEAK_RET
+    history.append(
+        _raw_row(
+            tourney_id="2024-0900",
+            tourney_date=20240201,
+            match_num=1,
+            winner_id="SRV",
+            loser_id="ELITE_RET",
+        )
+    )
+    history.append(
+        _raw_row(
+            tourney_id="2024-0901",
+            tourney_date=20240201,
+            match_num=2,
+            winner_id="SRV",
+            loser_id="WEAK_RET",
+        )
+    )
+    feat = build_feature_table(clean_matches(pd.DataFrame(history)), cfg)
+
+    row_elite = feat.loc[feat["tourney_id"] == "2024-0900"].iloc[0]
+    row_weak = feat.loc[feat["tourney_id"] == "2024-0901"].iloc[0]
+
+    mult_vs_elite = (
+        row_elite["a_ace_matchup_mult"]
+        if row_elite["player_a_id"] == "SRV"
+        else row_elite["b_ace_matchup_mult"]
+    )
+    mult_vs_weak = (
+        row_weak["a_ace_matchup_mult"]
+        if row_weak["player_a_id"] == "SRV"
+        else row_weak["b_ace_matchup_mult"]
+    )
+
+    assert pd.notna(mult_vs_elite)
+    assert mult_vs_elite < mult_vs_weak
+
+
+def test_recent_df_slump_and_surface_switch_isolation() -> None:
+    """Recent DF spike raises df_recent_momentum; surface switch isolates court speed."""
+    cfg = FeaturesConfig(
+        elo_initial=1500.0,
+        elo_k_base=32.0,
+        elo_surface_weight=0.5,
+        ewma_half_life_days=180.0,
+        eb_prior_strength_svpt=300.0,
+        court_speed_prior_matches=30,
+    )
+    rows = [
+        # 2022-2023: City Open on Clay with very low aces (1 ace per player)
+        _raw_row(
+            tourney_id="2022-0700",
+            tourney_name="Switch Open",
+            surface="Clay",
+            tourney_date=20220601,
+            season_year=2022,
+            match_num=1,
+            winner_id="DF_GUY",
+            loser_id="OTHER_1",
+            w_ace=1,
+            l_ace=1,
+            w_df=1,
+        ),
+        _raw_row(
+            tourney_id="2023-0700",
+            tourney_name="Switch Open",
+            surface="Clay",
+            tourney_date=20230601,
+            season_year=2023,
+            match_num=1,
+            winner_id="DF_GUY",
+            loser_id="OTHER_2",
+            w_ace=1,
+            l_ace=1,
+            w_df=1,
+        ),
+        # Recent 2024 DF slump: 12 double faults in 60 svpt
+        _raw_row(
+            tourney_id="2024-0699",
+            tourney_name="Warmup",
+            surface="Grass",
+            tourney_date=20240525,
+            season_year=2024,
+            match_num=1,
+            winner_id="DF_GUY",
+            loser_id="OTHER_3",
+            w_ace=10,
+            w_df=12,
+        ),
+        # Switch Open moves to Grass in 2024
+        _raw_row(
+            tourney_id="2024-0700",
+            tourney_name="Switch Open",
+            surface="Grass",
+            tourney_date=20240601,
+            season_year=2024,
+            match_num=1,
+            winner_id="DF_GUY",
+            loser_id="OTHER_4",
+        ),
+    ]
+
+    feat = build_feature_table(clean_matches(pd.DataFrame(rows)), cfg)
+    target = feat.loc[feat["tourney_id"] == "2024-0700"].iloc[0]
+
+    momentum = (
+        target["a_df_recent_momentum"]
+        if target["player_a_id"] == "DF_GUY"
+        else target["b_df_recent_momentum"]
+    )
+    assert momentum > 0.0
+    # Grass Switch Open must not inherit the prior Clay tournament's effective matches
+    assert target["tourney_hist_eff_matches"] == 0.0

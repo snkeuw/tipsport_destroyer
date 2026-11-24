@@ -1,0 +1,45 @@
+paths:
+  raw_dir: data/raw
+  processed_dir: data/processed
+  artifacts_dir: data/artifacts
+  duckdb_path: data/processed/tennis.duckdb
+
+data:
+  tours:
+    - ATP
+    - WTA
+  start_year: 2013
+  end_year: 2026
+  warmup_end_year: 2014
+  train_val_end_year: 2024
+  holdout_start_year: 2025
+  holdout_end_year: 2026
+  target_best_of: 3
+
+features:
+  elo_initial: 1500.0
+  elo_k_base: 32.0
+  elo_surface_weight: 0.5
+  ewma_half_life_days: 180.0
+  ewma_short_half_life_days: 28.0
+  ewma_long_half_life_days: 540.0
+  eb_prior_strength_svpt: 300.0
+  eb_short_prior_strength_svpt: 120.0
+  court_speed_prior_matches: 30
+  court_speed_year_decay: 0.65
+  same_tourney_prior_matches: 15
+
+simulation:
+  n_paths: 10000
+  random_seed: 42
+  min_serve_prob: 0.35
+  max_serve_prob: 0.85
+
+pricing:
+  ladder_steps: 3
+  default_margin: 0.0
+  max_margin: 0.10
+  margin_method: power
+  supported_stats:
+    - aces
+    - double_faults

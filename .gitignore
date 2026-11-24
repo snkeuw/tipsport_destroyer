@@ -1,0 +1,36 @@
+# Virtual environments & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Raw, processed, and artifact data files
+*.csv
+*.xlsx
+*.xls
+*.parquet
+*.duckdb
+*.duckdb.wal
+data/raw/*
+!data/raw/README.md
+data/processed/*
+data/artifacts/*
+
+# OS, IDE, and environment secrets
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.env
+
+# Personal local study notes (not part of public repo)
+NOTATKI_EDUKACYJNE.txt

@@ -1,0 +1,510 @@
+"""Combined Structural Probabilistic Engine (Rate ML + BO3 Simulator + Beta-Binomial)."""
+
+from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+import joblib
+import numpy as np
+import pandas as pd
+from scipy.optimize import minimize_scalar
+from scipy.special import betaln, gammaln
+
+from tennis_fair_pricer.models.calibration import (
+    calibrate_spw_to_moneyline,
+    devig_two_way_odds,
+    fit_beta_binomial_kappa,
+    sample_beta_binomial,
+)
+from tennis_fair_pricer.models.rate_models import TourRateModelBundle
+from tennis_fair_pricer.models.simulator import simulate_bo3_matches
+
+
+@dataclass
+class MatchDistribution:
+    """Coherent joint and marginal count distributions for a single BO3 match."""
+
+    tour: str
+    p_spw_a: float
+    p_spw_b: float
+    p_ace_a: float
+    p_ace_b: float
+    p_df_a: float
+    p_df_b: float
+    market_calibrated: bool
+    svpt_a: np.ndarray
+    svpt_b: np.ndarray
+    aces_a: np.ndarray
+    aces_b: np.ndarray
+    df_a: np.ndarray
+    df_b: np.ndarray
+    pmf_ace_a: np.ndarray
+    pmf_ace_b: np.ndarray
+    pmf_ace_total: np.ndarray
+    pmf_df_a: np.ndarray
+    pmf_df_b: np.ndarray
+    pmf_df_total: np.ndarray
+
+
+@lru_cache(maxsize=16)
+def _get_log_comb_table(max_k: int, max_n: int) -> np.ndarray:
+    """Precompute ``log C(n, k)`` matrix of shape ``(max_k + 1, max_n + 1)``."""
+    ks = np.arange(max_k + 1, dtype=np.float64)[:, None]
+    ns = np.arange(max_n + 1, dtype=np.float64)[None, :]
+    valid = ks <= ns
+    k_safe = np.where(valid, ks, 0.0)
+    table = gammaln(ns + 1.0) - gammaln(k_safe + 1.0) - gammaln(ns - k_safe + 1.0)
+    return np.where(valid, table, -np.inf)
+
+
+def _aggregate_svpt(svpt_samples: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    svpt_int = np.maximum(0, np.asarray(svpt_samples, dtype=np.int64))
+    counts = np.bincount(svpt_int)
+    unique_n = np.flatnonzero(counts > 0)
+    weights = counts[unique_n].astype(np.float64) / float(svpt_int.size)
+    return unique_n, weights
+
+
+def rao_blackwell_bb_pmf(
+    svpt_samples: np.ndarray,
+    p_hat: float,
+    kappa: float,
+    max_k: int,
+    unique_n: np.ndarray | None = None,
+    weights: np.ndarray | None = None,
+) -> np.ndarray:
+    """Compute Rao-Blackwellized Beta-Binomial marginal PMF over ``0..max_k``."""
+    if unique_n is None or weights is None:
+        unique_n, weights = _aggregate_svpt(svpt_samples)
+
+    p_clip = min(1.0 - 1e-6, max(1e-6, float(p_hat)))
+    alpha = kappa * p_clip
+    beta = kappa * (1.0 - p_clip)
+
+    max_u = int(unique_n.max()) if unique_n.size > 0 else 0
+    if max_u <= 250:
+        comb_slice = _get_log_comb_table(max_k, 250)[:, unique_n]
+    else:
+        ks_full = np.arange(max_k + 1, dtype=np.float64)[:, None]
+        ns_full = unique_n.astype(np.float64)[None, :]
+        valid = ks_full <= ns_full
+        k_safe = np.where(valid, ks_full, 0.0)
+        comb_slice = np.where(
+            valid,
+            gammaln(ns_full + 1.0) - gammaln(k_safe + 1.0) - gammaln(ns_full - k_safe + 1.0),
+            -np.inf,
+        )
+
+    ks = np.arange(max_k + 1, dtype=np.float64)[:, None]
+    ns = unique_n.astype(np.float64)[None, :]
+    valid = ks <= ns
+    k_safe = np.where(valid, ks, 0.0)
+    log_pmf = (
+        comb_slice
+        + betaln(k_safe + alpha, np.maximum(0.0, ns - k_safe) + beta)
+        - betaln(alpha, beta)
+    )
+    pmf_matrix = np.where(valid, np.exp(log_pmf), 0.0)
+    marginal = pmf_matrix @ weights
+    total = float(marginal.sum())
+    if total > 0.0:
+        marginal /= total
+    return marginal
+
+
+def _correlated_total_pmf(
+    rng: np.random.Generator,
+    svpt_a: np.ndarray,
+    svpt_b: np.ndarray,
+    p_a: float,
+    p_b: float,
+    kappa: float,
+    max_k_total: int,
+    draws_per_path: int = 2,
+) -> np.ndarray:
+    """Estimate correlated Match Total PMF by sampling counts over joint ``(svpt_a, svpt_b)``."""
+    if draws_per_path > 1:
+        sa_rep = np.repeat(svpt_a, draws_per_path)
+        sb_rep = np.repeat(svpt_b, draws_per_path)
+    else:
+        sa_rep = svpt_a
+        sb_rep = svpt_b
+    tot_draws = (
+        sample_beta_binomial(rng, sa_rep, p_a, kappa)
+        + sample_beta_binomial(rng, sb_rep, p_b, kappa)
+    )
+    tot_clipped = np.clip(tot_draws, 0, max_k_total)
+    hist = np.bincount(tot_clipped, minlength=max_k_total + 1)[: max_k_total + 1].astype(
+        np.float64
+    )
+    pmf = hist / float(tot_clipped.size) + 1e-6
+    pmf /= pmf.sum()
+    return pmf
+
+
+def _fit_spw_day_std(
+    p_spw_a: np.ndarray,
+    p_spw_b: np.ndarray,
+    actual_total_svpt: np.ndarray,
+    min_prob: float,
+    max_prob: float,
+    seed: int = 42,
+) -> float:
+    """Calibrate match-day serve form shock ``spw_day_std`` on validation BO3 matches."""
+    step = max(1, len(p_spw_a) // 400)
+    pa_sub = p_spw_a[::step]
+    pb_sub = p_spw_b[::step]
+    target_mean = float(np.mean(actual_total_svpt[::step]))
+    pairs = [
+        (round(float(a) * 200.0) / 200.0, round(float(b) * 200.0) / 200.0)
+        for a, b in zip(pa_sub, pb_sub, strict=False)
+    ]
+
+    def _sq_err(day_std: float) -> float:
+        cache: dict[tuple[float, float], float] = {}
+        sim_means: list[float] = []
+        for idx, pair in enumerate(pairs):
+            val = cache.get(pair)
+            if val is None:
+                sim = simulate_bo3_matches(
+                    pair[0],
+                    pair[1],
+                    n_paths=180,
+                    seed=seed + idx,
+                    spw_day_std=day_std,
+                    min_prob=min_prob,
+                    max_prob=max_prob,
+                )
+                val = sim.mean_svpt_a + sim.mean_svpt_b
+                cache[pair] = val
+            sim_means.append(val)
+        return (float(np.mean(sim_means)) - target_mean) ** 2
+
+    res = minimize_scalar(
+        _sq_err,
+        bounds=(0.0, 0.10),
+        method="bounded",
+        options={"xatol": 2e-3},
+    )
+    return float(res.x)
+
+
+@dataclass
+class StructuralPricerModel:
+    """End-to-end structural model: rate ML -> BO3 simulator -> Beta-Binomial counts."""
+
+    rate_bundles: dict[str, TourRateModelBundle]
+    kappas: dict[tuple[str, str], float]
+    model_type: Literal["lightgbm", "ridge"]
+    spw_day_stds: dict[str, float] = field(default_factory=dict)
+    min_serve_prob: float = 0.35
+    max_serve_prob: float = 0.85
+
+    @classmethod
+    def fit(
+        cls,
+        train_rate_df: pd.DataFrame,
+        val_bo3_df: pd.DataFrame,
+        tours: list[str],
+        model_type: Literal["lightgbm", "ridge"] = "lightgbm",
+        min_serve_prob: float = 0.35,
+        max_serve_prob: float = 0.85,
+    ) -> "StructuralPricerModel":
+        """Train per-tour rate models and estimate Beta-Binomial ``kappa`` on validation."""
+        bundles: dict[str, TourRateModelBundle] = {}
+        kappas: dict[tuple[str, str], float] = {}
+        spw_day_stds: dict[str, float] = {}
+
+        for tour in tours:
+            tr_tour = train_rate_df[train_rate_df["tour"] == tour]
+            if tr_tour.empty:
+                continue
+            val_tour = val_bo3_df[val_bo3_df["tour"] == tour]
+            bundle = TourRateModelBundle.fit(
+                tour=tour,
+                train_df=tr_tour,
+                val_df=val_tour if not val_tour.empty else None,
+                model_type=model_type,
+            )
+            bundles[tour] = bundle
+
+            cal_df = val_tour if not val_tour.empty else tr_tour
+            preds = bundle.predict_match_rates(
+                cal_df, min_spw=min_serve_prob, max_spw=max_serve_prob
+            )
+            svpt = np.concatenate(
+                [cal_df["target_a_svpt"].to_numpy(), cal_df["target_b_svpt"].to_numpy()]
+            )
+            for stat, ta, tb, pa_col, pb_col in (
+                ("aces", "target_a_aces", "target_b_aces", "p_ace_a", "p_ace_b"),
+                ("double_faults", "target_a_df", "target_b_df", "p_df_a", "p_df_b"),
+            ):
+                counts = np.concatenate([cal_df[ta].to_numpy(), cal_df[tb].to_numpy()])
+                p_hat = np.concatenate([preds[pa_col].to_numpy(), preds[pb_col].to_numpy()])
+                kappas[(tour, stat)] = fit_beta_binomial_kappa(counts, svpt, p_hat)
+
+            cal_bo3 = cal_df[cal_df["use_for_bo3_eval"]] if "use_for_bo3_eval" in cal_df else cal_df
+            if not cal_bo3.empty:
+                cal_preds = bundle.predict_match_rates(
+                    cal_bo3, min_spw=min_serve_prob, max_spw=max_serve_prob
+                )
+                act_total = (
+                    cal_bo3["target_a_svpt"].to_numpy(dtype=np.float64)
+                    + cal_bo3["target_b_svpt"].to_numpy(dtype=np.float64)
+                )
+                spw_day_stds[tour] = _fit_spw_day_std(
+                    cal_preds["p_spw_a"].to_numpy(dtype=np.float64),
+                    cal_preds["p_spw_b"].to_numpy(dtype=np.float64),
+                    act_total,
+                    min_prob=min_serve_prob,
+                    max_prob=max_serve_prob,
+                )
+            else:
+                spw_day_stds[tour] = 0.0
+
+        return cls(
+            rate_bundles=bundles,
+            kappas=kappas,
+            model_type=model_type,
+            spw_day_stds=spw_day_stds,
+            min_serve_prob=min_serve_prob,
+            max_serve_prob=max_serve_prob,
+        )
+
+    def predict_match_distribution(
+        self,
+        match_row: pd.DataFrame | pd.Series | dict[str, object],
+        n_paths: int = 10_000,
+        seed: int = 42,
+        ml_odds: tuple[float, float] | None = None,
+        margin_method: Literal["proportional", "power"] = "power",
+        max_k_player: int = 50,
+        max_k_total: int = 85,
+    ) -> MatchDistribution:
+        """Predict full coherent joint and marginal distributions for one BO3 match."""
+        if isinstance(match_row, dict):
+            row_df = pd.DataFrame([match_row])
+        elif isinstance(match_row, pd.Series):
+            row_df = match_row.to_frame().T
+        else:
+            row_df = match_row.iloc[[0]].copy()
+
+        tour = str(row_df["tour"].iloc[0])
+        bundle = self.rate_bundles[tour]
+        rates = bundle.predict_match_rates(
+            row_df, min_spw=self.min_serve_prob, max_spw=self.max_serve_prob
+        ).iloc[0]
+
+        p_spw_a = float(rates["p_spw_a"])
+        p_spw_b = float(rates["p_spw_b"])
+        p_ace_a = float(rates["p_ace_a"])
+        p_ace_b = float(rates["p_ace_b"])
+        p_df_a = float(rates["p_df_a"])
+        p_df_b = float(rates["p_df_b"])
+
+        day_std = self.spw_day_stds.get(tour, 0.0)
+        market_calibrated = False
+        if ml_odds is not None:
+            o_a, o_b = ml_odds
+            if o_a > 1.0 and o_b > 1.0:
+                p_mkt_a, _ = devig_two_way_odds(o_a, o_b, method=margin_method)
+                p_spw_a, p_spw_b = calibrate_spw_to_moneyline(
+                    p_spw_a,
+                    p_spw_b,
+                    target_win_prob_a=p_mkt_a,
+                    min_prob=self.min_serve_prob,
+                    max_prob=self.max_serve_prob,
+                    spw_day_std=day_std,
+                )
+                market_calibrated = True
+
+        sim = simulate_bo3_matches(
+            p_spw_a,
+            p_spw_b,
+            n_paths=n_paths,
+            seed=seed,
+            spw_day_std=day_std,
+            min_prob=self.min_serve_prob,
+            max_prob=self.max_serve_prob,
+        )
+        k_ace = self.kappas[(tour, "aces")]
+        k_df = self.kappas[(tour, "double_faults")]
+
+        rng = np.random.default_rng(seed + 101)
+        aces_a = sample_beta_binomial(rng, sim.svpt_a, p_ace_a, k_ace)
+        aces_b = sample_beta_binomial(rng, sim.svpt_b, p_ace_b, k_ace)
+        df_a = sample_beta_binomial(rng, sim.svpt_a, p_df_a, k_df)
+        df_b = sample_beta_binomial(rng, sim.svpt_b, p_df_b, k_df)
+
+        pmf_ace_a = rao_blackwell_bb_pmf(sim.svpt_a, p_ace_a, k_ace, max_k_player)
+        pmf_ace_b = rao_blackwell_bb_pmf(sim.svpt_b, p_ace_b, k_ace, max_k_player)
+        pmf_df_a = rao_blackwell_bb_pmf(sim.svpt_a, p_df_a, k_df, max_k_player)
+        pmf_df_b = rao_blackwell_bb_pmf(sim.svpt_b, p_df_b, k_df, max_k_player)
+
+        pmf_ace_total = _correlated_total_pmf(
+            rng, sim.svpt_a, sim.svpt_b, p_ace_a, p_ace_b, k_ace, max_k_total, draws_per_path=4
+        )
+        pmf_df_total = _correlated_total_pmf(
+            rng, sim.svpt_a, sim.svpt_b, p_df_a, p_df_b, k_df, max_k_total, draws_per_path=4
+        )
+
+        return MatchDistribution(
+            tour=tour,
+            p_spw_a=p_spw_a,
+            p_spw_b=p_spw_b,
+            p_ace_a=p_ace_a,
+            p_ace_b=p_ace_b,
+            p_df_a=p_df_a,
+            p_df_b=p_df_b,
+            market_calibrated=market_calibrated,
+            svpt_a=sim.svpt_a,
+            svpt_b=sim.svpt_b,
+            aces_a=aces_a,
+            aces_b=aces_b,
+            df_a=df_a,
+            df_b=df_b,
+            pmf_ace_a=pmf_ace_a,
+            pmf_ace_b=pmf_ace_b,
+            pmf_ace_total=pmf_ace_total,
+            pmf_df_a=pmf_df_a,
+            pmf_df_b=pmf_df_b,
+            pmf_df_total=pmf_df_total,
+        )
+
+    def predict_batch_pmfs(
+        self,
+        bo3_df: pd.DataFrame,
+        max_k_player: int = 50,
+        max_k_total: int = 85,
+        n_paths: int = 1_500,
+        seed: int = 42,
+        use_market_odds: bool = False,
+        margin_method: Literal["proportional", "power"] = "power",
+    ) -> dict[str, np.ndarray]:
+        """Predict PMF matrices for a batch of BO3 matches using fine-grid simulation cache."""
+        n = len(bo3_df)
+        out = {
+            "ace_a": np.zeros((n, max_k_player + 1), dtype=np.float64),
+            "ace_b": np.zeros((n, max_k_player + 1), dtype=np.float64),
+            "ace_total": np.zeros((n, max_k_total + 1), dtype=np.float64),
+            "df_a": np.zeros((n, max_k_player + 1), dtype=np.float64),
+            "df_b": np.zeros((n, max_k_player + 1), dtype=np.float64),
+            "df_total": np.zeros((n, max_k_total + 1), dtype=np.float64),
+        }
+        if n == 0:
+            return out
+
+        rng = np.random.default_rng(seed + 1000)
+        sim_cache: dict[
+            tuple[float, float, float],
+            tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+        ] = {}
+
+        for tour, idx_labels in bo3_df.groupby("tour").groups.items():
+            pos = bo3_df.index.get_indexer(idx_labels)
+            sub = bo3_df.loc[idx_labels]
+            bundle = self.rate_bundles[str(tour)]
+            rates = bundle.predict_match_rates(
+                sub, min_spw=self.min_serve_prob, max_spw=self.max_serve_prob
+            )
+            k_ace = self.kappas[(str(tour), "aces")]
+            k_df = self.kappas[(str(tour), "double_faults")]
+            day_std = self.spw_day_stds.get(str(tour), 0.0)
+
+            has_odds = (
+                use_market_odds
+                and "ml_odds_a" in sub.columns
+                and "ml_odds_b" in sub.columns
+            )
+            ml_a_arr = sub["ml_odds_a"].to_numpy(dtype=np.float64) if has_odds else None
+            ml_b_arr = sub["ml_odds_b"].to_numpy(dtype=np.float64) if has_odds else None
+
+            spw_a_arr = rates["p_spw_a"].to_numpy(dtype=np.float64)
+            spw_b_arr = rates["p_spw_b"].to_numpy(dtype=np.float64)
+            ace_a_arr = rates["p_ace_a"].to_numpy(dtype=np.float64)
+            ace_b_arr = rates["p_ace_b"].to_numpy(dtype=np.float64)
+            df_a_arr = rates["p_df_a"].to_numpy(dtype=np.float64)
+            df_b_arr = rates["p_df_b"].to_numpy(dtype=np.float64)
+
+            for local_i, row_pos in enumerate(pos):
+                pa = float(spw_a_arr[local_i])
+                pb = float(spw_b_arr[local_i])
+                if has_odds and ml_a_arr is not None and ml_b_arr is not None:
+                    oa = float(ml_a_arr[local_i])
+                    ob = float(ml_b_arr[local_i])
+                    if np.isfinite(oa) and np.isfinite(ob) and oa > 1.0 and ob > 1.0:
+                        p_mkt, _ = devig_two_way_odds(oa, ob, method=margin_method)
+                        pa, pb = calibrate_spw_to_moneyline(
+                            pa,
+                            pb,
+                            target_win_prob_a=p_mkt,
+                            min_prob=self.min_serve_prob,
+                            max_prob=self.max_serve_prob,
+                            spw_day_std=day_std,
+                        )
+
+                grid_key = (
+                    round(pa * 200.0) / 200.0,
+                    round(pb * 200.0) / 200.0,
+                    round(day_std, 4),
+                )
+                cached = sim_cache.get(grid_key)
+                if cached is None:
+                    sim = simulate_bo3_matches(
+                        grid_key[0],
+                        grid_key[1],
+                        n_paths=n_paths,
+                        seed=seed + len(sim_cache),
+                        spw_day_std=day_std,
+                        min_prob=self.min_serve_prob,
+                        max_prob=self.max_serve_prob,
+                    )
+                    un_a, w_a = _aggregate_svpt(sim.svpt_a)
+                    un_b, w_b = _aggregate_svpt(sim.svpt_b)
+                    cached = (sim.svpt_a, sim.svpt_b, un_a, w_a, un_b, w_b)
+                    sim_cache[grid_key] = cached
+
+                svpt_a, svpt_b, un_a, w_a, un_b, w_b = cached
+                p_aa = float(ace_a_arr[local_i])
+                p_ab = float(ace_b_arr[local_i])
+                p_da = float(df_a_arr[local_i])
+                p_db = float(df_b_arr[local_i])
+
+                out["ace_a"][row_pos] = rao_blackwell_bb_pmf(
+                    svpt_a, p_aa, k_ace, max_k_player, unique_n=un_a, weights=w_a
+                )
+                out["ace_b"][row_pos] = rao_blackwell_bb_pmf(
+                    svpt_b, p_ab, k_ace, max_k_player, unique_n=un_b, weights=w_b
+                )
+                out["ace_total"][row_pos] = _correlated_total_pmf(
+                    rng, svpt_a, svpt_b, p_aa, p_ab, k_ace, max_k_total, draws_per_path=2
+                )
+                out["df_a"][row_pos] = rao_blackwell_bb_pmf(
+                    svpt_a, p_da, k_df, max_k_player, unique_n=un_a, weights=w_a
+                )
+                out["df_b"][row_pos] = rao_blackwell_bb_pmf(
+                    svpt_b, p_db, k_df, max_k_player, unique_n=un_b, weights=w_b
+                )
+                out["df_total"][row_pos] = _correlated_total_pmf(
+                    rng, svpt_a, svpt_b, p_da, p_db, k_df, max_k_total, draws_per_path=2
+                )
+
+        return out
+
+    def save(self, path: Path) -> Path:
+        """Serialize trained StructuralPricerModel artifact to disk via joblib."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        joblib.dump(self, path, compress=3)
+        return path
+
+    @classmethod
+    def load(cls, path: Path | str) -> "StructuralPricerModel":
+        """Load serialized StructuralPricerModel artifact from disk."""
+        resolved = Path(path)
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Model artifact not found at '{resolved}'.")
+        loaded = joblib.load(resolved)
+        if not isinstance(loaded, cls):
+            raise TypeError(f"Expected StructuralPricerModel at '{resolved}', got {type(loaded)}")
+        return loaded
