@@ -79,6 +79,8 @@ class LiveFeatureContext:
             long_half_life_days=cfg.ewma_long_half_life_days,
             prior_strength_svpt=cfg.eb_prior_strength_svpt,
             short_prior_strength_svpt=cfg.eb_short_prior_strength_svpt,
+            recent_matches_window=cfg.recent_matches_window,
+            recent_prior_strength_svpt=cfg.eb_recent_prior_strength_svpt,
         )
         court_tracker = CourtSpeedTracker(
             prior_matches=cfg.court_speed_prior_matches,

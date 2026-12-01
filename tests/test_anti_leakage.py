@@ -6,6 +6,7 @@ from tennis_fair_pricer.config import FeaturesConfig
 from tennis_fair_pricer.data import clean_matches
 from tennis_fair_pricer.data.ingest import REQUIRED_RAW_COLUMNS
 from tennis_fair_pricer.features import build_feature_table
+from tennis_fair_pricer.features.rates import PlayerRateTracker
 
 
 def _raw_row(**overrides: object) -> dict[str, object]:
@@ -400,3 +401,64 @@ def test_recent_df_slump_and_surface_switch_isolation() -> None:
     assert momentum > 0.0
     # Grass Switch Open must not inherit the prior Clay tournament's effective matches
     assert target["tourney_hist_eff_matches"] == 0.0
+
+
+def test_recent_n_matches_window_ignores_calendar_gaps_and_evicts_old() -> None:
+    """Rolling last-N window ignores calendar gaps and evicts matches beyond maxlen."""
+    tracker = PlayerRateTracker(
+        short_half_life_days=28.0,
+        med_half_life_days=180.0,
+        recent_matches_window=3,
+        recent_prior_strength_svpt=100.0,
+    )
+    tracker.update_match(
+        tour="ATP",
+        surface="Hard",
+        match_ordinal=1,
+        w_id="S1",
+        l_id="O1",
+        w_svpt=60.0,
+        w_ace=20.0,
+        w_df=0.0,
+        w_1st_in=40.0,
+        w_1st_won=32.0,
+        w_2nd_won=12.0,
+        l_svpt=60.0,
+        l_ace=2.0,
+        l_df=3.0,
+        l_1st_in=36.0,
+        l_1st_won=24.0,
+        l_2nd_won=10.0,
+    )
+
+    f_day2 = tracker.get_pre_match("ATP", "S1", "Hard", match_ordinal=2)
+    f_gap = tracker.get_pre_match("ATP", "S1", "Hard", match_ordinal=92)
+    assert f_day2["ace_rate_last_n"] > f_day2["ace_rate_med"]
+    assert f_gap["ace_rate_last_n"] > f_gap["ace_rate_short"]
+
+    # Feed 3 zero-ace matches so the initial 20-ace match is evicted from deque(maxlen=3)
+    for idx in range(3):
+        tracker.update_match(
+            tour="ATP",
+            surface="Hard",
+            match_ordinal=100 + idx,
+            w_id="S1",
+            l_id=f"O{idx + 2}",
+            w_svpt=60.0,
+            w_ace=0.0,
+            w_df=0.0,
+            w_1st_in=40.0,
+            w_1st_won=32.0,
+            w_2nd_won=12.0,
+            l_svpt=60.0,
+            l_ace=2.0,
+            l_df=3.0,
+            l_1st_in=36.0,
+            l_1st_won=24.0,
+            l_2nd_won=10.0,
+        )
+
+    hist = tracker._players[("ATP", "S1")]
+    assert len(hist.recent_matches) == 3
+    f_after_evict = tracker.get_pre_match("ATP", "S1", "Hard", match_ordinal=105)
+    assert f_after_evict["ace_rate_last_n"] < f_after_evict["ace_rate_med"]

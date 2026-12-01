@@ -67,6 +67,11 @@ def _matchup_interaction(
         + _logit(ret_rates["ret_ace_against_short"])
         - _logit(base_ace)
     )
+    ace_last_n_logodds = (
+        _logit(srv_rates["ace_rate_last_n"])
+        + _logit(ret_rates["ret_ace_against_last_n"])
+        - _logit(base_ace)
+    )
 
     df_mult = (srv_rates["df_rate_surf"] * ret_rates["ret_df_against_surf"]) / base_df
     df_logodds = (
@@ -79,10 +84,20 @@ def _matchup_interaction(
         + _logit(ret_rates["ret_df_against_short"])
         - _logit(base_df)
     )
+    df_last_n_logodds = (
+        _logit(srv_rates["df_rate_last_n"])
+        + _logit(ret_rates["ret_df_against_last_n"])
+        - _logit(base_df)
+    )
 
     spw_logodds = (
         _logit(srv_rates["spw_rate_surf"])
         + _logit(ret_rates["ret_spw_against_surf"])
+        - _logit(base_spw)
+    )
+    spw_last_n_logodds = (
+        _logit(srv_rates["spw_rate_last_n"])
+        + _logit(ret_rates["ret_spw_against_last_n"])
         - _logit(base_spw)
     )
 
@@ -90,10 +105,13 @@ def _matchup_interaction(
         "ace_matchup_mult": ace_mult,
         "ace_matchup_logodds": ace_logodds,
         "ace_short_matchup_logodds": ace_short_logodds,
+        "ace_last_n_matchup_logodds": ace_last_n_logodds,
         "df_matchup_mult": df_mult,
         "df_matchup_logodds": df_logodds,
         "df_short_matchup_logodds": df_short_logodds,
+        "df_last_n_matchup_logodds": df_last_n_logodds,
         "spw_matchup_logodds": spw_logodds,
+        "spw_last_n_matchup_logodds": spw_last_n_logodds,
         "expected_ace_rate_prior": _inv_logit(ace_logodds),
     }
 
@@ -126,6 +144,8 @@ def build_feature_table(
         long_half_life_days=cfg.ewma_long_half_life_days,
         prior_strength_svpt=cfg.eb_prior_strength_svpt,
         short_prior_strength_svpt=cfg.eb_short_prior_strength_svpt,
+        recent_matches_window=cfg.recent_matches_window,
+        recent_prior_strength_svpt=cfg.eb_recent_prior_strength_svpt,
     )
     court_tracker = CourtSpeedTracker(
         prior_matches=cfg.court_speed_prior_matches,

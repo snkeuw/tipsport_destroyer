@@ -69,6 +69,8 @@ class FeaturesConfig(BaseModel):
     ewma_long_half_life_days: float = Field(default=540.0, gt=0.0)
     eb_prior_strength_svpt: float = Field(gt=0.0)
     eb_short_prior_strength_svpt: float = Field(default=120.0, gt=0.0)
+    recent_matches_window: int = Field(default=8, ge=1, le=50)
+    eb_recent_prior_strength_svpt: float = Field(default=100.0, gt=0.0)
     court_speed_prior_matches: int = Field(gt=0)
     court_speed_year_decay: float = Field(default=0.65, gt=0.0, le=1.0)
     same_tourney_prior_matches: int = Field(default=15, gt=0)

@@ -165,14 +165,19 @@ class _RateBank:
 
 
 class _PlayerHistory:
-    __slots__ = ("long", "med", "short", "surf_med", "workload")
+    __slots__ = ("long", "med", "recent_matches", "short", "surf_med", "workload")
 
-    def __init__(self) -> None:
+    def __init__(self, recent_window: int = 8) -> None:
         self.short = _RateBank()
         self.med = _RateBank()
         self.long = _RateBank()
         self.surf_med: dict[str, _RateBank] = {}
         self.workload: deque[tuple[int, float]] = deque()
+        # Rolling buffer of last N matches:
+        # (svpt, ace, df, first_in, second_svpt, spw_pts, opp_svpt, opp_ace, opp_df, opp_spw_pts)
+        self.recent_matches: deque[
+            tuple[float, float, float, float, float, float, float, float, float, float]
+        ] = deque(maxlen=recent_window)
 
 
 class PlayerRateTracker:
@@ -185,12 +190,16 @@ class PlayerRateTracker:
         long_half_life_days: float = 540.0,
         prior_strength_svpt: float = 300.0,
         short_prior_strength_svpt: float = 120.0,
+        recent_matches_window: int = 8,
+        recent_prior_strength_svpt: float = 100.0,
     ) -> None:
         self.short_half_life_days = short_half_life_days
         self.med_half_life_days = med_half_life_days
         self.long_half_life_days = long_half_life_days
         self.prior_strength_svpt = prior_strength_svpt
         self.short_prior_strength_svpt = short_prior_strength_svpt
+        self.recent_matches_window = recent_matches_window
+        self.recent_prior_strength_svpt = recent_prior_strength_svpt
 
         self._players: dict[tuple[str, str], _PlayerHistory] = {}
         # Online (tour, surface) running sums [num, den] for zero-leakage priors
@@ -243,7 +252,7 @@ class PlayerRateTracker:
         key = (tour, player_id)
         hist = self._players.get(key)
         if hist is None:
-            hist = _PlayerHistory()
+            hist = _PlayerHistory(self.recent_matches_window)
             self._players[key] = hist
         return hist
 
@@ -293,10 +302,21 @@ class PlayerRateTracker:
                 "ret_spw_against_long": base["ret_spw_against_rate"],
                 "ret_spw_against_surf": base["ret_spw_against_rate"],
                 "ret_2nd_won_med": base["ret_2nd_won_rate"],
+                "ace_rate_last_n": base["ace_rate"],
+                "df_rate_last_n": base["df_rate"],
+                "df_per_2nd_serve_last_n": base["df_per_2nd_serve"],
+                "first_in_rate_last_n": base["first_in_rate"],
+                "spw_rate_last_n": base["spw_rate"],
+                "ret_ace_against_last_n": base["ret_ace_against_rate"],
+                "ret_df_against_last_n": base["ret_df_against_rate"],
+                "ret_spw_against_last_n": base["ret_spw_against_rate"],
                 "ace_recent_momentum": 0.0,
                 "df_recent_momentum": 0.0,
                 "spw_recent_momentum": 0.0,
                 "first_in_recent_momentum": 0.0,
+                "ace_last_n_momentum": 0.0,
+                "df_last_n_momentum": 0.0,
+                "spw_last_n_momentum": 0.0,
                 "serve_svpt_eff_med": 0.0,
                 "ret_svpt_eff_med": 0.0,
                 "matches_last_14d": 0.0,
@@ -372,6 +392,40 @@ class PlayerRateTracker:
         ret_df_short = s_short(hist.short.ret_df, ret_df_med)
         ret_spw_short = s_short(hist.short.ret_spw, ret_spw_med)
 
+        # Level 2c: Calendar-gap-invariant rolling last-N-matches form shrunk toward medium rate
+        rec_svpt = 0.0
+        rec_ace = 0.0
+        rec_df = 0.0
+        rec_first_in = 0.0
+        rec_second_svpt = 0.0
+        rec_spw_pts = 0.0
+        rec_opp_svpt = 0.0
+        rec_opp_ace = 0.0
+        rec_opp_df = 0.0
+        rec_opp_spw_pts = 0.0
+        for row in hist.recent_matches:
+            rec_svpt += row[0]
+            rec_ace += row[1]
+            rec_df += row[2]
+            rec_first_in += row[3]
+            rec_second_svpt += row[4]
+            rec_spw_pts += row[5]
+            rec_opp_svpt += row[6]
+            rec_opp_ace += row[7]
+            rec_opp_df += row[8]
+            rec_opp_spw_pts += row[9]
+
+        p_rec = self.recent_prior_strength_svpt
+        p_rec_2nd = p_rec * 0.38
+        ace_last_n = (rec_ace + p_rec * ace_med) / (rec_svpt + p_rec)
+        df_last_n = (rec_df + p_rec * df_med) / (rec_svpt + p_rec)
+        df_2nd_last_n = (rec_df + p_rec_2nd * df_2nd_med) / (rec_second_svpt + p_rec_2nd)
+        first_in_last_n = (rec_first_in + p_rec * first_in_med) / (rec_svpt + p_rec)
+        spw_last_n = (rec_spw_pts + p_rec * spw_med) / (rec_svpt + p_rec)
+        ret_ace_last_n = (rec_opp_ace + p_rec * ret_ace_med) / (rec_opp_svpt + p_rec)
+        ret_df_last_n = (rec_opp_df + p_rec * ret_df_med) / (rec_opp_svpt + p_rec)
+        ret_spw_last_n = (rec_opp_spw_pts + p_rec * ret_spw_med) / (rec_opp_svpt + p_rec)
+
         # Workload / fatigue strictly prior to match_ordinal
         while hist.workload and (match_ordinal - hist.workload[0][0]) > 14:
             hist.workload.popleft()
@@ -412,10 +466,21 @@ class PlayerRateTracker:
             "ret_spw_against_long": ret_spw_long,
             "ret_spw_against_surf": ret_spw_surf,
             "ret_2nd_won_med": ret_2nd_won_med,
+            "ace_rate_last_n": ace_last_n,
+            "df_rate_last_n": df_last_n,
+            "df_per_2nd_serve_last_n": df_2nd_last_n,
+            "first_in_rate_last_n": first_in_last_n,
+            "spw_rate_last_n": spw_last_n,
+            "ret_ace_against_last_n": ret_ace_last_n,
+            "ret_df_against_last_n": ret_df_last_n,
+            "ret_spw_against_last_n": ret_spw_last_n,
             "ace_recent_momentum": ace_short - ace_med,
             "df_recent_momentum": df_short - df_med,
             "spw_recent_momentum": spw_short - spw_med,
             "first_in_recent_momentum": first_in_short - first_in_med,
+            "ace_last_n_momentum": ace_last_n - ace_med,
+            "df_last_n_momentum": df_last_n - df_med,
+            "spw_last_n_momentum": spw_last_n - spw_med,
             "serve_svpt_eff_med": svpt_eff_med,
             "ret_svpt_eff_med": ret_eff_med,
             "matches_last_14d": matches_14d,
@@ -486,17 +551,32 @@ class PlayerRateTracker:
                 opp_second_won=opp_second_won,
             )
 
+        second_svpt = max(0.0, svpt - first_in)
+        opp_second_svpt = max(0.0, opp_svpt - opp_first_in)
+        spw_pts = first_won + second_won
+        opp_spw_pts = opp_first_won + opp_second_won
+
         hist.workload.append((match_ordinal, svpt))
+        if svpt > 0.0:
+            hist.recent_matches.append(
+                (
+                    svpt,
+                    ace,
+                    df,
+                    first_in,
+                    second_svpt,
+                    spw_pts,
+                    opp_svpt,
+                    opp_ace,
+                    opp_df,
+                    opp_spw_pts,
+                )
+            )
 
         bucket = self._tour_surf_totals.get((tour, surface))
         if bucket is None:
             bucket = self._init_baseline_bucket(tour, surface)
             self._tour_surf_totals[(tour, surface)] = bucket
-
-        second_svpt = max(0.0, svpt - first_in)
-        opp_second_svpt = max(0.0, opp_svpt - opp_first_in)
-        spw_pts = first_won + second_won
-        opp_spw_pts = opp_first_won + opp_second_won
 
         bucket["ace_rate"][0] += ace
         bucket["ace_rate"][1] += svpt
