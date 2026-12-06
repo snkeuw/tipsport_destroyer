@@ -4,8 +4,10 @@ from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
 import numpy as np
+import pandas as pd
 
-from tennis_fair_pricer.models.structural import MatchDistribution
+from tennis_fair_pricer.features.live import LiveFeatureContext
+from tennis_fair_pricer.models.structural import MatchDistribution, StructuralPricerModel
 from tennis_fair_pricer.pricing.odds import apply_margin, prob_to_fair_odds
 
 
@@ -304,15 +306,6 @@ def price_match_distribution(
         ),
     )
 
-    from tennis_fair_pricer.models.simulator import prob_win_bo3_with_day_shock
-
-    # Match win probability estimated directly from simulated serve points
-    # (exact BO3 Markov win prob when market calibrated matches target closely)
-    sim_win_prob_a = prob_win_bo3_with_day_shock(dist.p_spw_a, dist.p_spw_b)
-    # Approximate 3-set share from total service points distribution
-    total_svpt = dist.svpt_a + dist.svpt_b
-    prob_three_sets = float(np.mean(total_svpt >= 165))
-
     return MatchPricingResult(
         tour=dist.tour,
         player_a=player_a,
@@ -331,11 +324,67 @@ def price_match_distribution(
         p_df_b=dist.p_df_b,
         expected_svpt_a=float(np.mean(dist.svpt_a)),
         expected_svpt_b=float(np.mean(dist.svpt_b)),
-        sim_win_prob_a=sim_win_prob_a,
-        prob_three_sets=prob_three_sets,
+        sim_win_prob_a=dist.win_prob_a,
+        prob_three_sets=dist.prob_three_sets,
         aces=aces_block,
         double_faults=df_block,
     )
+
+
+def price_upcoming_match(
+    model: StructuralPricerModel,
+    live_ctx: LiveFeatureContext,
+    tour: str,
+    player_a: str,
+    player_b: str,
+    surface: str = "Hard",
+    tourney_name: str = "Tour Event",
+    indoor: str = "O",
+    tourney_tier: str = "tier_250",
+    round_name: str = "R32",
+    draw_size: float = 32.0,
+    match_date: pd.Timestamp | None = None,
+    allow_unknown: bool = False,
+    ml_odds: tuple[float, float] | None = None,
+    ladder_steps: int = 3,
+    margin: float = 0.0,
+    margin_method: Literal["proportional", "power"] = "power",
+    n_paths: int = 10_000,
+    seed: int = 42,
+) -> tuple[MatchDistribution, MatchPricingResult]:
+    """End-to-end helper: build live features, simulate BO3 match, and price all markets."""
+    feat_row, meta_a, meta_b = live_ctx.build_upcoming_match_row(
+        tour=tour,
+        player_a=player_a,
+        player_b=player_b,
+        surface=surface,
+        tourney_name=tourney_name,
+        indoor=indoor,
+        tourney_tier=tourney_tier,
+        round_name=round_name,
+        draw_size=draw_size,
+        match_date=match_date,
+        allow_unknown=allow_unknown,
+    )
+    dist = model.predict_match_distribution(
+        feat_row,
+        n_paths=n_paths,
+        seed=seed,
+        ml_odds=ml_odds,
+        margin_method=margin_method,
+    )
+    priced = price_match_distribution(
+        dist=dist,
+        player_a=meta_a.name,
+        player_b=meta_b.name,
+        surface=surface,
+        tourney_name=tourney_name,
+        indoor=indoor,
+        ladder_steps=ladder_steps,
+        margin=margin,
+        margin_method=margin_method,
+    )
+    return dist, priced
 
 
 def _format_count_section(mkt: CountMarketPricing, margin: float) -> list[str]:

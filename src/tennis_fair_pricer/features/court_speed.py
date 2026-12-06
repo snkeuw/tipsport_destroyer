@@ -2,6 +2,8 @@
 
 import re
 
+from tennis_fair_pricer.features.rates import _DecayedAccumulator
+
 _DEFAULT_COURT_SPEED: dict[tuple[str, str], tuple[float, float, float]] = {
     ("ATP", "Hard"): (0.085, 0.037, 0.650),
     ("ATP", "Clay"): (0.054, 0.034, 0.625),
@@ -32,31 +34,44 @@ class CourtSpeedTracker:
         prior_matches: int = 30,
         year_decay: float = 0.65,
         same_tourney_prior_matches: int = 15,
+        env_half_life_days: float = 365.0,
     ) -> None:
         self.prior_matches = prior_matches
         self.year_decay = year_decay
         self.same_tourney_prior_matches = same_tourney_prior_matches
+        self.env_half_life_days = env_half_life_days
 
-        # (tour, surface, indoor) -> [ace_sum, df_sum, spw_sum, count]
-        self._env_totals: dict[tuple[str, str, str], list[float]] = {}
+        # (tour, surface, indoor) -> (ace_acc, df_acc, spw_acc)
+        self._env_totals: dict[
+            tuple[str, str, str],
+            tuple[_DecayedAccumulator, _DecayedAccumulator, _DecayedAccumulator],
+        ] = {}
         # (tour, norm_tourney_name, surface) -> {season_year: [ace, df, spw, resid, n]}
         self._hist_buckets: dict[tuple[str, str, str], dict[int, list[float]]] = {}
         # (tour, tourney_id) -> [ace_sum, df_sum, spw_sum, resid_sum, count]
         self._same_tourney: dict[tuple[str, str], list[float]] = {}
 
-    def _get_env_baseline(self, tour: str, surface: str, indoor: str) -> tuple[float, float, float]:
-        key = (tour, surface, indoor)
-        bucket = self._env_totals.get(key)
+    def _get_env_baseline(
+        self, tour: str, surface: str, indoor: str, match_ordinal: int
+    ) -> tuple[float, float, float]:
+        ace0, df0, spw0 = _DEFAULT_COURT_SPEED.get(
+            (tour, surface),
+            _DEFAULT_COURT_SPEED.get((tour, "Hard"), (0.065, 0.045, 0.615)),
+        )
+        bucket = self._env_totals.get((tour, surface, indoor))
         if bucket is None:
-            ace0, df0, spw0 = _DEFAULT_COURT_SPEED.get(
-                (tour, surface),
-                _DEFAULT_COURT_SPEED.get((tour, "Hard"), (0.065, 0.045, 0.615)),
-            )
-            w = 5.0
-            bucket = [w * ace0, w * df0, w * spw0, w]
-            self._env_totals[key] = bucket
-        n = bucket[3]
-        return bucket[0] / n, bucket[1] / n, bucket[2] / n
+            return ace0, df0, spw0
+
+        w = 5.0
+        hl = self.env_half_life_days
+        d_ace, n_ace = bucket[0].decayed_totals(match_ordinal, hl)
+        d_df, n_df = bucket[1].decayed_totals(match_ordinal, hl)
+        d_spw, n_spw = bucket[2].decayed_totals(match_ordinal, hl)
+        return (
+            (d_ace + w * ace0) / (n_ace + w),
+            (d_df + w * df0) / (n_df + w),
+            (d_spw + w * spw0) / (n_spw + w),
+        )
 
     def get_pre_match(
         self,
@@ -66,9 +81,11 @@ class CourtSpeedTracker:
         surface: str,
         indoor: str,
         season_year: int,
+        match_ordinal: int | None = None,
     ) -> dict[str, float]:
         """Return pre-match historical and same-tournament court speed indicators."""
-        base_ace, base_df, base_spw = self._get_env_baseline(tour, surface, indoor)
+        eff_ord = match_ordinal if match_ordinal is not None else int(season_year * 365.25)
+        base_ace, base_df, base_spw = self._get_env_baseline(tour, surface, indoor, eff_ord)
         hist_key = (tour, _normalize_tourney_name(tourney_name), surface)
         year_map = self._hist_buckets.get(hist_key)
 
@@ -135,16 +152,19 @@ class CourtSpeedTracker:
         match_df_rate: float,
         match_spw_rate: float,
         expected_match_ace_rate: float,
+        match_ordinal: int | None = None,
     ) -> None:
         """Update online environment baseline, season bucket, and same-tournament state."""
+        eff_ord = match_ordinal if match_ordinal is not None else int(season_year * 365.25)
         env_key = (tour, surface, indoor)
-        if env_key not in self._env_totals:
-            self._get_env_baseline(tour, surface, indoor)
-        env_bucket = self._env_totals[env_key]
-        env_bucket[0] += match_ace_rate
-        env_bucket[1] += match_df_rate
-        env_bucket[2] += match_spw_rate
-        env_bucket[3] += 1.0
+        env_bucket = self._env_totals.get(env_key)
+        if env_bucket is None:
+            env_bucket = (_DecayedAccumulator(), _DecayedAccumulator(), _DecayedAccumulator())
+            self._env_totals[env_key] = env_bucket
+        hl = self.env_half_life_days
+        env_bucket[0].update(eff_ord, hl, match_ace_rate, 1.0)
+        env_bucket[1].update(eff_ord, hl, match_df_rate, 1.0)
+        env_bucket[2].update(eff_ord, hl, match_spw_rate, 1.0)
 
         ace_resid = match_ace_rate - expected_match_ace_rate
 

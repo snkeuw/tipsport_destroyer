@@ -21,7 +21,7 @@ from tennis_fair_pricer.config import AppConfig, load_config
 from tennis_fair_pricer.evaluation.backtest import BACKTEST_SUMMARY_NAME, MODEL_ARTIFACT_NAME
 from tennis_fair_pricer.features import LIVE_CONTEXT_ARTIFACT_NAME, LiveFeatureContext
 from tennis_fair_pricer.models import StructuralPricerModel
-from tennis_fair_pricer.pricing import price_match_distribution
+from tennis_fair_pricer.pricing import price_upcoming_match
 
 
 def _clean_opt_float(val: float) -> float | None:
@@ -180,8 +180,15 @@ def create_app(
         ctx = container.get_live_context()
         cfg = container.cfg
 
+        ml_odds = (
+            (request.ml_odds_a, request.ml_odds_b)
+            if request.ml_odds_a is not None and request.ml_odds_b is not None
+            else None
+        )
         try:
-            feat_row, meta_a, meta_b = ctx.build_upcoming_match_row(
+            _, priced = price_upcoming_match(
+                model=model_inst,
+                live_ctx=ctx,
                 tour=request.tour,
                 player_a=request.player_a,
                 player_b=request.player_b,
@@ -189,34 +196,16 @@ def create_app(
                 tourney_name=request.tourney_name,
                 indoor=request.indoor,
                 round_name=request.round_name,
+                ml_odds=ml_odds,
+                ladder_steps=cfg.pricing.ladder_steps,
+                margin=request.margin,
+                margin_method=request.margin_method,
+                n_paths=request.n_paths,
+                seed=cfg.simulation.random_seed,
             )
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-        ml_odds = (
-            (request.ml_odds_a, request.ml_odds_b)
-            if request.ml_odds_a is not None and request.ml_odds_b is not None
-            else None
-        )
-        dist = model_inst.predict_match_distribution(
-            feat_row,
-            n_paths=request.n_paths,
-            seed=cfg.simulation.random_seed,
-            ml_odds=ml_odds,
-            margin_method=request.margin_method,
-        )
-        priced = price_match_distribution(
-            dist=dist,
-            player_a=meta_a.name,
-            player_b=meta_b.name,
-            surface=request.surface,
-            tourney_name=request.tourney_name,
-            indoor=request.indoor,
-            ladder_steps=cfg.pricing.ladder_steps,
-            margin=request.margin,
-            margin_method=request.margin_method,
-        )
-        return PriceResponse.model_validate(priced.to_dict())
+        return priced
 
     @api.get("/backtest/summary", response_model=BacktestSummaryResponse, tags=["diagnostics"])
     def backtest_summary() -> BacktestSummaryResponse:

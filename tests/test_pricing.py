@@ -1,6 +1,7 @@
 """Unit tests for fair-value odds, margin round-trip, coherent pricing, and benchmark."""
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -8,10 +9,8 @@ import pandas as pd
 import pytest
 
 from tennis_fair_pricer.config import FeaturesConfig
-from tennis_fair_pricer.data import clean_matches
-from tennis_fair_pricer.data.ingest import REQUIRED_RAW_COLUMNS
 from tennis_fair_pricer.evaluation import compare_to_benchmark_csv
-from tennis_fair_pricer.features import LiveFeatureContext, build_feature_table
+from tennis_fair_pricer.features import LiveFeatureContext
 from tennis_fair_pricer.models import StructuralPricerModel, beta_binomial_pmf
 from tennis_fair_pricer.pricing import (
     apply_margin,
@@ -20,90 +19,6 @@ from tennis_fair_pricer.pricing import (
     price_count_pmf,
     price_match_distribution,
 )
-
-
-def _build_synthetic_silver_and_features(
-    n_matches: int = 120, seed: int = 77
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    rng = np.random.default_rng(seed)
-    rows = []
-    players = [f"P{i}" for i in range(1, 11)]
-
-    for idx in range(n_matches):
-        w_idx, l_idx = rng.choice(len(players), size=2, replace=False)
-        tour = "ATP" if idx % 2 == 0 else "WTA"
-        year = 2022 if idx < n_matches * 0.7 else 2023
-        w_svpt = int(rng.integers(55, 90))
-        l_svpt = int(rng.integers(55, 90))
-        w_1st_in = int(0.62 * w_svpt)
-        l_1st_in = int(0.60 * l_svpt)
-
-        row = {col: None for col in REQUIRED_RAW_COLUMNS}
-        row.update(
-            {
-                "tourney_id": f"{year}-{200 + idx // 6}",
-                "tourney_name": "City Open",
-                "surface": "Hard" if idx % 3 != 0 else "Clay",
-                "draw_size": 32,
-                "tourney_level": "250",
-                "indoor": "O",
-                "tourney_date": year * 10000 + 201 + (idx // 6) * 7,
-                "match_num": (idx % 6) + 1,
-                "winner_id": players[w_idx],
-                "winner_name": f"Player {players[w_idx]}",
-                "winner_hand": "R",
-                "winner_ht": 188 if tour == "ATP" else 174,
-                "winner_ioc": "USA",
-                "winner_age": 24.0,
-                "winner_rank": int(w_idx + 1),
-                "winner_rank_points": 2000,
-                "loser_id": players[l_idx],
-                "loser_name": f"Player {players[l_idx]}",
-                "loser_hand": "R",
-                "loser_ht": 184 if tour == "ATP" else 172,
-                "loser_ioc": "ESP",
-                "loser_age": 25.0,
-                "loser_rank": int(l_idx + 1),
-                "loser_rank_points": 1800,
-                "score": "6-4 6-4",
-                "best_of": 3,
-                "round": "R32",
-                "minutes": 90,
-                "w_ace": int(rng.binomial(w_svpt, 0.08 if tour == "ATP" else 0.04)),
-                "w_df": int(rng.binomial(w_svpt, 0.04)),
-                "w_svpt": w_svpt,
-                "w_1stIn": w_1st_in,
-                "w_1stWon": int(0.72 * w_1st_in),
-                "w_2ndWon": int(0.50 * (w_svpt - w_1st_in)),
-                "w_SvGms": 10,
-                "w_bpSaved": 2,
-                "w_bpFaced": 3,
-                "l_ace": int(rng.binomial(l_svpt, 0.07 if tour == "ATP" else 0.035)),
-                "l_df": int(rng.binomial(l_svpt, 0.05)),
-                "l_svpt": l_svpt,
-                "l_1stIn": l_1st_in,
-                "l_1stWon": int(0.65 * l_1st_in),
-                "l_2ndWon": int(0.45 * (l_svpt - l_1st_in)),
-                "l_SvGms": 10,
-                "l_bpSaved": 2,
-                "l_bpFaced": 5,
-                "tour": tour,
-                "season_year": year,
-                "source_file": "synth.csv",
-            }
-        )
-        rows.append(row)
-
-    silver = clean_matches(pd.DataFrame(rows))
-    cfg = FeaturesConfig(
-        elo_initial=1500.0,
-        elo_k_base=32.0,
-        elo_surface_weight=0.5,
-        ewma_half_life_days=180.0,
-        eb_prior_strength_svpt=300.0,
-        court_speed_prior_matches=30,
-    )
-    return silver, build_feature_table(silver, cfg)
 
 
 @pytest.mark.parametrize("method", ["proportional", "power"])
@@ -140,9 +55,11 @@ def test_count_market_pricing_axioms_and_monotonicity() -> None:
         assert best_diff <= abs(q.prob_over - 0.5) + 1e-12
 
 
-def test_match_pricing_coherence_h2h_and_json_roundtrip() -> None:
+def test_match_pricing_coherence_h2h_and_json_roundtrip(
+    synthetic_dataset_factory: Callable[..., tuple[pd.DataFrame, pd.DataFrame]],
+) -> None:
     """Player, Total, and Head-to-Head quotes are coherent and JSON-serializable."""
-    _, feat = _build_synthetic_silver_and_features(n_matches=120)
+    _, feat = synthetic_dataset_factory(n_matches=120, seed=77)
     train_df = feat[feat["season_year"] == 2022].reset_index(drop=True)
     val_df = feat[feat["season_year"] == 2023].reset_index(drop=True)
     model = StructuralPricerModel.fit(
@@ -175,18 +92,14 @@ def test_match_pricing_coherence_h2h_and_json_roundtrip() -> None:
     assert len(dumped) > 500
 
 
-def test_live_context_and_benchmark_compare_synthetic_csv(tmp_path: Path) -> None:
+def test_live_context_and_benchmark_compare_synthetic_csv(
+    tmp_path: Path,
+    synthetic_dataset_factory: Callable[..., tuple[pd.DataFrame, pd.DataFrame]],
+    features_cfg: FeaturesConfig,
+) -> None:
     """LiveFeatureContext builds upcoming rows and benchmark_compare evaluates CSV quotes."""
-    silver, feat = _build_synthetic_silver_and_features(n_matches=120)
-    cfg = FeaturesConfig(
-        elo_initial=1500.0,
-        elo_k_base=32.0,
-        elo_surface_weight=0.5,
-        ewma_half_life_days=180.0,
-        eb_prior_strength_svpt=300.0,
-        court_speed_prior_matches=30,
-    )
-    live_ctx = LiveFeatureContext.from_silver_df(silver, cfg)
+    silver, feat = synthetic_dataset_factory(n_matches=120, seed=77)
+    live_ctx = LiveFeatureContext.from_silver_df(silver, features_cfg)
     ctx_path = live_ctx.save(tmp_path / "live_ctx.joblib")
     reloaded_ctx = LiveFeatureContext.load(ctx_path)
 

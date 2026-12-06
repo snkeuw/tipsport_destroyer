@@ -1,11 +1,14 @@
 """Automated anti-leakage invariance and domain sanity tests for Phase 3 features."""
 
+from datetime import date
+
 import pandas as pd
 
 from tennis_fair_pricer.config import FeaturesConfig
 from tennis_fair_pricer.data import clean_matches
 from tennis_fair_pricer.data.ingest import REQUIRED_RAW_COLUMNS
 from tennis_fair_pricer.features import build_feature_table
+from tennis_fair_pricer.features.court_speed import CourtSpeedTracker
 from tennis_fair_pricer.features.rates import PlayerRateTracker
 
 
@@ -462,3 +465,134 @@ def test_recent_n_matches_window_ignores_calendar_gaps_and_evicts_old() -> None:
     assert len(hist.recent_matches) == 3
     f_after_evict = tracker.get_pre_match("ATP", "S1", "Hard", match_ordinal=105)
     assert f_after_evict["ace_rate_last_n"] < f_after_evict["ace_rate_med"]
+
+
+def test_recent_n_matches_geometric_decay_weights_newest_more() -> None:
+    """With geometric decay < 1.0, having a spike match most recently raises ace_rate_last_n."""
+
+    def _run_sequence(ace_seq: list[float]) -> float:
+        tracker = PlayerRateTracker(
+            short_half_life_days=28.0,
+            med_half_life_days=180.0,
+            recent_matches_window=4,
+            recent_matches_decay=0.90,
+            recent_prior_strength_svpt=100.0,
+        )
+        for idx, ace_cnt in enumerate(ace_seq, start=1):
+            tracker.update_match(
+                tour="ATP",
+                surface="Hard",
+                match_ordinal=idx,
+                w_id="S1",
+                l_id=f"O{idx}",
+                w_svpt=60.0,
+                w_ace=ace_cnt,
+                w_df=1.0,
+                w_1st_in=40.0,
+                w_1st_won=30.0,
+                w_2nd_won=10.0,
+                l_svpt=60.0,
+                l_ace=3.0,
+                l_df=2.0,
+                l_1st_in=36.0,
+                l_1st_won=24.0,
+                l_2nd_won=10.0,
+            )
+        return tracker.get_pre_match("ATP", "S1", "Hard", match_ordinal=10)["ace_rate_last_n"]
+
+    oldest_spike = _run_sequence([18.0, 2.0, 2.0, 2.0])
+    newest_spike = _run_sequence([2.0, 2.0, 2.0, 18.0])
+    assert newest_spike > oldest_spike
+
+
+def test_decayed_league_and_court_baselines_adapt_to_era_shift() -> None:
+    """Decayed baselines forget stale 2015 high-DF era once 2018 low-DF matches accumulate."""
+    rate_tracker = PlayerRateTracker(baseline_half_life_days=365.0, prior_strength_svpt=300.0)
+    court_tracker = CourtSpeedTracker(env_half_life_days=365.0)
+
+    ord_2015 = date(2015, 6, 1).toordinal()
+    for idx in range(25):
+        d = ord_2015 + idx
+        rate_tracker.update_match(
+            tour="ATP",
+            surface="Hard",
+            match_ordinal=d,
+            w_id=f"A{idx}",
+            l_id=f"B{idx}",
+            w_svpt=80.0,
+            w_ace=6.0,
+            w_df=10.0,
+            w_1st_in=48.0,
+            w_1st_won=36.0,
+            w_2nd_won=15.0,
+            l_svpt=80.0,
+            l_ace=6.0,
+            l_df=10.0,
+            l_1st_in=48.0,
+            l_1st_won=36.0,
+            l_2nd_won=15.0,
+        )
+        court_tracker.update(
+            tour="ATP",
+            tourney_id=f"2015-{idx}",
+            tourney_name=f"OldOpen{idx}",
+            surface="Hard",
+            indoor="O",
+            season_year=2015,
+            match_ace_rate=0.075,
+            match_df_rate=0.125,
+            match_spw_rate=0.6375,
+            expected_match_ace_rate=0.075,
+            match_ordinal=d,
+        )
+
+    ord_2018 = date(2018, 10, 1).toordinal()
+    for idx in range(25):
+        d = ord_2018 + idx
+        rate_tracker.update_match(
+            tour="ATP",
+            surface="Hard",
+            match_ordinal=d,
+            w_id=f"C{idx}",
+            l_id=f"D{idx}",
+            w_svpt=80.0,
+            w_ace=6.0,
+            w_df=1.0,
+            w_1st_in=48.0,
+            w_1st_won=36.0,
+            w_2nd_won=15.0,
+            l_svpt=80.0,
+            l_ace=6.0,
+            l_df=1.0,
+            l_1st_in=48.0,
+            l_1st_won=36.0,
+            l_2nd_won=15.0,
+        )
+        court_tracker.update(
+            tour="ATP",
+            tourney_id=f"2018-{idx}",
+            tourney_name=f"NewOpen{idx}",
+            surface="Hard",
+            indoor="O",
+            season_year=2018,
+            match_ace_rate=0.075,
+            match_df_rate=0.0125,
+            match_spw_rate=0.6375,
+            expected_match_ace_rate=0.075,
+            match_ordinal=d,
+        )
+
+    ord_2019 = date(2019, 1, 15).toordinal()
+    league_base = rate_tracker.get_tour_surface_baseline("ATP", "Hard", match_ordinal=ord_2019)
+    court_base = court_tracker.get_pre_match(
+        tour="ATP",
+        tourney_id="2019-NEW",
+        tourney_name="Brand New Event",
+        surface="Hard",
+        indoor="O",
+        season_year=2019,
+        match_ordinal=ord_2019,
+    )
+    # 2015 DF rate was 12.5%, 2018 was 1.25%; decayed 2019 baseline must lie near recent low-DF era
+    assert league_base["df_rate"] < 0.030
+    assert court_base["tourney_hist_df_rate"] < 0.030

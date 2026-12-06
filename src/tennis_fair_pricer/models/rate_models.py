@@ -202,6 +202,12 @@ def _extract_perspective(match_df: pd.DataFrame, server: Literal["a", "b"]) -> p
 
     out = pd.DataFrame(data, index=match_df.index)
     out["tour"] = match_df["tour"].astype(str).to_numpy()
+    if "tourney_date" in match_df.columns:
+        out["tourney_date"] = pd.to_datetime(match_df["tourney_date"]).to_numpy()
+    if "season_year" in match_df.columns:
+        out["season_year"] = pd.to_numeric(match_df["season_year"], errors="coerce").to_numpy(
+            dtype=np.float64
+        )
     return out
 
 
@@ -216,6 +222,38 @@ def stack_server_returner(match_df: pd.DataFrame) -> pd.DataFrame:
     part_a = _extract_perspective(match_df, "a")
     part_b = _extract_perspective(match_df, "b")
     return pd.concat([part_a, part_b], ignore_index=True)
+
+
+def _compute_sample_weights(
+    stacked_df: pd.DataFrame,
+    recency_half_life_years: float | None = None,
+) -> np.ndarray:
+    """Compute sample weights combining service points played with exponential recency decay."""
+    base_w = np.maximum(stacked_df["target_svpt"].to_numpy(dtype=np.float64), 1.0)
+    if recency_half_life_years is None or recency_half_life_years <= 0.0:
+        return base_w
+
+    half_life = float(recency_half_life_years)
+    if "tourney_date" in stacked_df.columns:
+        dates = pd.to_datetime(stacked_df["tourney_date"], errors="coerce")
+        if dates.notna().all():
+            max_date = dates.max()
+            age_years = np.maximum(
+                0.0,
+                (max_date - dates).dt.total_seconds().to_numpy(dtype=np.float64)
+                / (365.25 * 86400.0),
+            )
+            return base_w * np.power(2.0, -age_years / half_life)
+
+    if "season_year" in stacked_df.columns:
+        years = pd.to_numeric(stacked_df["season_year"], errors="coerce").to_numpy(
+            dtype=np.float64
+        )
+        if np.isfinite(years).all():
+            age_years = np.maximum(0.0, float(np.max(years)) - years)
+            return base_w * np.power(2.0, -age_years / half_life)
+
+    return base_w
 
 
 def _build_regressor(model_type: Literal["lightgbm", "ridge"]) -> lgb.LGBMRegressor | Pipeline:
@@ -262,15 +300,16 @@ class TourRateModelBundle:
         train_df: pd.DataFrame,
         val_df: pd.DataFrame | None = None,
         model_type: Literal["lightgbm", "ridge"] = "lightgbm",
+        recency_half_life_years: float | None = None,
     ) -> "TourRateModelBundle":
-        """Fit ``spw``, ``ace``, and ``df`` rate models weighted by service points played."""
+        """Fit ``spw``, ``ace``, and ``df`` rate models weighted by service points and recency."""
         tr_sub = train_df[train_df["tour"] == tour]
         if tr_sub.empty:
             raise ValueError(f"No training rows found for tour={tour}")
 
         tr_stacked = stack_server_returner(tr_sub)
         x_tr = tr_stacked[list(RATE_FEATURE_COLS)]
-        w_tr = np.maximum(tr_stacked["target_svpt"].to_numpy(dtype=np.float64), 1.0)
+        w_tr = _compute_sample_weights(tr_stacked, recency_half_life_years=recency_half_life_years)
 
         val_stacked: pd.DataFrame | None = None
         if val_df is not None:

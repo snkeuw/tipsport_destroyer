@@ -70,7 +70,9 @@ class FeaturesConfig(BaseModel):
     eb_prior_strength_svpt: float = Field(gt=0.0)
     eb_short_prior_strength_svpt: float = Field(default=120.0, gt=0.0)
     recent_matches_window: int = Field(default=8, ge=1, le=50)
+    recent_matches_decay: float = Field(default=0.90, gt=0.0, le=1.0)
     eb_recent_prior_strength_svpt: float = Field(default=100.0, gt=0.0)
+    baseline_half_life_days: float = Field(default=365.0, gt=0.0)
     court_speed_prior_matches: int = Field(gt=0)
     court_speed_year_decay: float = Field(default=0.65, gt=0.0, le=1.0)
     same_tourney_prior_matches: int = Field(default=15, gt=0)
@@ -92,6 +94,14 @@ class SimulationConfig(BaseModel):
         if self.min_serve_prob >= self.max_serve_prob:
             raise ValueError("min_serve_prob must be strictly smaller than max_serve_prob")
         return self
+
+
+class ModelingConfig(BaseModel):
+    """Hyperparameters for time-decayed model fitting."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    train_recency_half_life_years: float | None = Field(default=3.0, gt=0.0)
 
 
 class PricingConfig(BaseModel):
@@ -122,6 +132,7 @@ class AppConfig(BaseModel):
     data: DataConfig
     features: FeaturesConfig
     simulation: SimulationConfig
+    modeling: ModelingConfig = Field(default_factory=ModelingConfig)
     pricing: PricingConfig
 
 

@@ -1,6 +1,7 @@
 """Walk-forward and frozen out-of-sample backtest engine (2015-2026)."""
 
 import json
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,41 @@ MODEL_ARTIFACT_NAME = "structural_pricer.joblib"
 BACKTEST_SUMMARY_NAME = "backtest_summary.json"
 BACKTEST_HOLDOUT_CSV = "backtest_holdout.csv"
 
+_STAT_SPECS: tuple[tuple[str, str, str, str, str, str, str], ...] = (
+    ("aces", "target_a_aces", "target_b_aces", "target_total_aces", "ace_a", "ace_b", "ace_total"),
+    (
+        "double_faults",
+        "target_a_df",
+        "target_b_df",
+        "target_total_df",
+        "df_a",
+        "df_b",
+        "df_total",
+    ),
+)
+
+
+def _iter_stat_slices(
+    df: pd.DataFrame,
+    pmfs: dict[str, np.ndarray],
+    mask: np.ndarray,
+) -> Iterator[tuple[str, str, np.ndarray, np.ndarray]]:
+    """Yield ``(stat, market_scope, y_true, pmf_matrix)`` slices for a boolean row mask."""
+    sub = df.loc[mask]
+    for stat, a_col, b_col, tot_col, k_a, k_b, k_tot in _STAT_SPECS:
+        yield (
+            stat,
+            "player",
+            np.concatenate([sub[a_col].to_numpy(), sub[b_col].to_numpy()]),
+            np.vstack([pmfs[k_a][mask], pmfs[k_b][mask]]),
+        )
+        yield (
+            stat,
+            "match_total",
+            sub[tot_col].to_numpy(),
+            pmfs[k_tot][mask],
+        )
+
 
 def _evaluate_model_outputs(
     model_name: str,
@@ -34,54 +70,15 @@ def _evaluate_model_outputs(
         mask = (df["tour"] == tour).to_numpy()
         if not np.any(mask):
             continue
-
-        for stat, a_col, b_col, tot_col, k_a, k_b, k_tot in (
-            (
-                "aces",
-                "target_a_aces",
-                "target_b_aces",
-                "target_total_aces",
-                "ace_a",
-                "ace_b",
-                "ace_total",
-            ),
-            (
-                "double_faults",
-                "target_a_df",
-                "target_b_df",
-                "target_total_df",
-                "df_a",
-                "df_b",
-                "df_total",
-            ),
-        ):
-            y_player = np.concatenate(
-                [df.loc[mask, a_col].to_numpy(), df.loc[mask, b_col].to_numpy()]
-            )
-            p_player = np.vstack([pmfs[k_a][mask], pmfs[k_b][mask]])
-            m_player = evaluate_predictions(y_player, p_player, seed=seed)
+        for stat, scope, y_true, p_mat in _iter_stat_slices(df, pmfs, mask):
             records.append(
                 {
                     "model": model_name,
                     "tour": tour,
                     "stat": stat,
-                    "market_scope": "player",
-                    "obs": int(y_player.size),
-                    **m_player,
-                }
-            )
-
-            y_total = df.loc[mask, tot_col].to_numpy()
-            p_total = pmfs[k_tot][mask]
-            m_total = evaluate_predictions(y_total, p_total, seed=seed)
-            records.append(
-                {
-                    "model": model_name,
-                    "tour": tour,
-                    "stat": stat,
-                    "market_scope": "match_total",
-                    "obs": int(y_total.size),
-                    **m_total,
+                    "market_scope": scope,
+                    "obs": int(y_true.size),
+                    **evaluate_predictions(y_true, p_mat, seed=seed),
                 }
             )
     return records
@@ -99,51 +96,15 @@ def _surface_breakdown(
             mask = ((df["tour"] == tour) & (df["surface"] == surface)).to_numpy()
             if int(np.sum(mask)) < 20:
                 continue
-            for stat, a_col, b_col, tot_col, k_a, k_b, k_tot in (
-                (
-                    "aces",
-                    "target_a_aces",
-                    "target_b_aces",
-                    "target_total_aces",
-                    "ace_a",
-                    "ace_b",
-                    "ace_total",
-                ),
-                (
-                    "double_faults",
-                    "target_a_df",
-                    "target_b_df",
-                    "target_total_df",
-                    "df_a",
-                    "df_b",
-                    "df_total",
-                ),
-            ):
-                y_p = np.concatenate(
-                    [df.loc[mask, a_col].to_numpy(), df.loc[mask, b_col].to_numpy()]
-                )
-                p_p = np.vstack([pmfs[k_a][mask], pmfs[k_b][mask]])
+            for stat, scope, y_true, p_mat in _iter_stat_slices(df, pmfs, mask):
                 records.append(
                     {
                         "tour": tour,
                         "surface": surface,
                         "stat": stat,
-                        "market_scope": "player",
-                        "obs": int(y_p.size),
-                        **evaluate_predictions(y_p, p_p, seed=seed),
-                    }
-                )
-
-                y_t = df.loc[mask, tot_col].to_numpy()
-                p_t = pmfs[k_tot][mask]
-                records.append(
-                    {
-                        "tour": tour,
-                        "surface": surface,
-                        "stat": stat,
-                        "market_scope": "match_total",
-                        "obs": int(y_t.size),
-                        **evaluate_predictions(y_t, p_t, seed=seed),
+                        "market_scope": scope,
+                        "obs": int(y_true.size),
+                        **evaluate_predictions(y_true, p_mat, seed=seed),
                     }
                 )
     return records
@@ -160,42 +121,11 @@ def _calibration_diagnostics(
         mask = (df["tour"] == tour).to_numpy()
         if not np.any(mask):
             continue
-        for stat, a_col, b_col, tot_col, k_a, k_b, k_tot in (
-            (
-                "aces",
-                "target_a_aces",
-                "target_b_aces",
-                "target_total_aces",
-                "ace_a",
-                "ace_b",
-                "ace_total",
-            ),
-            (
-                "double_faults",
-                "target_a_df",
-                "target_b_df",
-                "target_total_df",
-                "df_a",
-                "df_b",
-                "df_total",
-            ),
-        ):
-            y_p = np.concatenate(
-                [df.loc[mask, a_col].to_numpy(), df.loc[mask, b_col].to_numpy()]
-            )
-            p_p = np.vstack([pmfs[k_a][mask], pmfs[k_b][mask]])
-            pit_p = randomized_pit(y_p, p_p, seed=seed)
-            diag[f"{tour}_{stat}_player"] = {
-                "reliability": reliability_curve(y_p, p_p),
-                "pit_hist": pit_histogram(pit_p),
-            }
-
-            y_t = df.loc[mask, tot_col].to_numpy()
-            p_t = pmfs[k_tot][mask]
-            pit_t = randomized_pit(y_t, p_t, seed=seed)
-            diag[f"{tour}_{stat}_match_total"] = {
-                "reliability": reliability_curve(y_t, p_t),
-                "pit_hist": pit_histogram(pit_t),
+        for stat, scope, y_true, p_mat in _iter_stat_slices(df, pmfs, mask):
+            pit = randomized_pit(y_true, p_mat, seed=seed)
+            diag[f"{tour}_{stat}_{scope}"] = {
+                "reliability": reliability_curve(y_true, p_mat),
+                "pit_hist": pit_histogram(pit),
             }
     return diag
 
@@ -235,15 +165,18 @@ def run_backtest_pipeline(
         & features_df["use_for_bo3_eval"]
     ].reset_index(drop=True)
 
+    recency_hl = cfg.modeling.train_recency_half_life_years
     poisson_base = HistoricalPoissonBaseline.fit(pd.concat([train_bo3, val_bo3], ignore_index=True))
     direct_lgbm = DirectLightGBMBaseline.fit(train_bo3, val_bo3, tours=tours)
     struct_ridge = StructuralPricerModel.fit(
         train_rate, val_bo3, tours=tours, model_type="ridge",
         min_serve_prob=min_spw, max_serve_prob=max_spw,
+        recency_half_life_years=recency_hl,
     )
     struct_lgbm = StructuralPricerModel.fit(
         train_rate, val_bo3, tours=tours, model_type="lightgbm",
         min_serve_prob=min_spw, max_serve_prob=max_spw,
+        recency_half_life_years=recency_hl,
     )
 
     holdout_records: list[dict[str, Any]] = []
@@ -323,6 +256,7 @@ def run_backtest_pipeline(
         wf_str = StructuralPricerModel.fit(
             wf_tr_rate, wf_val_bo3, tours=tours, model_type="lightgbm",
             min_serve_prob=min_spw, max_serve_prob=max_spw,
+            recency_half_life_years=recency_hl,
         )
 
         for name, pmf_map in (

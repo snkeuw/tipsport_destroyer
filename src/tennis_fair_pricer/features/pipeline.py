@@ -116,6 +116,187 @@ def _matchup_interaction(
     }
 
 
+def _init_trackers(
+    cfg: FeaturesConfig,
+) -> tuple[EloTracker, PlayerRateTracker, CourtSpeedTracker]:
+    """Instantiate online Elo, player rate, and court speed trackers from config."""
+    return (
+        EloTracker(
+            initial_elo=cfg.elo_initial,
+            k_base=cfg.elo_k_base,
+            surface_weight=cfg.elo_surface_weight,
+        ),
+        PlayerRateTracker(
+            short_half_life_days=cfg.ewma_short_half_life_days,
+            med_half_life_days=cfg.ewma_half_life_days,
+            long_half_life_days=cfg.ewma_long_half_life_days,
+            prior_strength_svpt=cfg.eb_prior_strength_svpt,
+            short_prior_strength_svpt=cfg.eb_short_prior_strength_svpt,
+            recent_matches_window=cfg.recent_matches_window,
+            recent_matches_decay=cfg.recent_matches_decay,
+            recent_prior_strength_svpt=cfg.eb_recent_prior_strength_svpt,
+            baseline_half_life_days=cfg.baseline_half_life_days,
+        ),
+        CourtSpeedTracker(
+            prior_matches=cfg.court_speed_prior_matches,
+            year_decay=cfg.court_speed_year_decay,
+            same_tourney_prior_matches=cfg.same_tourney_prior_matches,
+            env_half_life_days=cfg.baseline_half_life_days,
+        ),
+    )
+
+
+def _update_trackers_from_record(
+    rec: Any,
+    elo_tracker: EloTracker,
+    rate_tracker: PlayerRateTracker,
+    court_tracker: CourtSpeedTracker,
+    expected_match_ace: float | None = None,
+) -> None:
+    """Update online Elo, player rate, and court speed states from one match record."""
+    tour = str(rec.tour)
+    surface = str(rec.surface)
+    match_ordinal = rec.tourney_date.toordinal()
+    w_id = str(rec.winner_id)
+    l_id = str(rec.loser_id)
+
+    if bool(rec.use_for_rate_history):
+        if expected_match_ace is None:
+            w_rates = rate_tracker.get_pre_match(tour, w_id, surface, match_ordinal)
+            l_rates = rate_tracker.get_pre_match(tour, l_id, surface, match_ordinal)
+            base = rate_tracker.get_tour_surface_baseline(tour, surface, match_ordinal)
+            expected_match_ace = 0.5 * (
+                _matchup_interaction(w_rates, l_rates, base)["expected_ace_rate_prior"]
+                + _matchup_interaction(l_rates, w_rates, base)["expected_ace_rate_prior"]
+            )
+
+        rate_tracker.update_match(
+            tour=tour,
+            surface=surface,
+            match_ordinal=match_ordinal,
+            w_id=w_id,
+            l_id=l_id,
+            w_svpt=float(rec.w_svpt),
+            w_ace=float(rec.w_ace),
+            w_df=float(rec.w_df),
+            w_1st_in=float(rec.w_1stIn),
+            w_1st_won=float(rec.w_1stWon),
+            w_2nd_won=float(rec.w_2ndWon),
+            l_svpt=float(rec.l_svpt),
+            l_ace=float(rec.l_ace),
+            l_df=float(rec.l_df),
+            l_1st_in=float(rec.l_1stIn),
+            l_1st_won=float(rec.l_1stWon),
+            l_2nd_won=float(rec.l_2ndWon),
+        )
+        court_tracker.update(
+            tour=tour,
+            tourney_id=str(rec.tourney_id),
+            tourney_name=str(rec.tourney_name),
+            surface=surface,
+            indoor=str(rec.indoor),
+            season_year=int(rec.season_year),
+            match_ace_rate=0.5 * (float(rec.w_ace_rate) + float(rec.l_ace_rate)),
+            match_df_rate=0.5 * (float(rec.w_df_rate) + float(rec.l_df_rate)),
+            match_spw_rate=0.5 * (float(rec.w_spw_rate) + float(rec.l_spw_rate)),
+            expected_match_ace_rate=expected_match_ace,
+            match_ordinal=match_ordinal,
+        )
+
+    elo_tracker.update(tour, w_id, l_id, surface, match_ordinal)
+
+
+def _assemble_match_feature_row(
+    *,
+    tour: str,
+    season_year: int,
+    tourney_date: Any,
+    tourney_name: str,
+    surface: str,
+    indoor: str,
+    tourney_tier: str,
+    round_name: str,
+    round_order: int,
+    draw_size: float,
+    a_id: str,
+    b_id: str,
+    a_name: str,
+    b_name: str,
+    a_hand: str,
+    b_hand: str,
+    a_ht: float,
+    b_ht: float,
+    a_age: float,
+    b_age: float,
+    a_rank: float,
+    b_rank: float,
+    a_elo: dict[str, float],
+    b_elo: dict[str, float],
+    a_rates: dict[str, float],
+    b_rates: dict[str, float],
+    a_inter: dict[str, float],
+    b_inter: dict[str, float],
+    base: dict[str, float],
+    court: dict[str, float],
+) -> dict[str, Any]:
+    """Assemble the shared Player A vs Player B pre-match feature dictionary."""
+    a_log_rank = _safe_log_rank(a_rank)
+    b_log_rank = _safe_log_rank(b_rank)
+    elo_diff = a_elo["elo_blended"] - b_elo["elo_blended"]
+
+    row: dict[str, Any] = {
+        "tour": tour,
+        "season_year": season_year,
+        "tourney_date": tourney_date,
+        "tourney_name": tourney_name,
+        "surface": surface,
+        "indoor": indoor,
+        "is_indoor": 1 if indoor == "I" else 0,
+        "tourney_tier": tourney_tier,
+        "round": round_name,
+        "round_order": round_order,
+        "draw_size": draw_size,
+        "player_a_id": a_id,
+        "player_b_id": b_id,
+        "player_a_name": a_name,
+        "player_b_name": b_name,
+        "a_is_lefty": 1 if a_hand == "L" else 0,
+        "b_is_lefty": 1 if b_hand == "L" else 0,
+        "same_hand": 1 if (a_hand in {"R", "L"} and a_hand == b_hand) else 0,
+        "a_ht": a_ht,
+        "b_ht": b_ht,
+        "ht_diff_a_minus_b": a_ht - b_ht,
+        "a_age": a_age,
+        "b_age": b_age,
+        "a_log_rank": a_log_rank,
+        "b_log_rank": b_log_rank,
+        "log_rank_diff": a_log_rank - b_log_rank,
+        "elo_blended_diff": elo_diff,
+        "abs_elo_blended_diff": abs(elo_diff),
+        "elo_surface_diff": a_elo["elo_surface"] - b_elo["elo_surface"],
+        "elo_win_prob_a": EloTracker.expected_win_prob(
+            a_elo["elo_blended"], b_elo["elo_blended"]
+        ),
+        "base_tour_surf_ace_rate": base["ace_rate"],
+        "base_tour_surf_df_rate": base["df_rate"],
+        "base_tour_surf_spw_rate": base["spw_rate"],
+    }
+
+    for prefix, block in (
+        ("a_", a_elo),
+        ("b_", b_elo),
+        ("a_", a_rates),
+        ("b_", b_rates),
+        ("a_", a_inter),
+        ("b_", b_inter),
+        ("", court),
+    ):
+        for k, v in block.items():
+            row[f"{prefix}{k}"] = v
+
+    return row
+
+
 def build_feature_table(
     silver_df: pd.DataFrame,
     cfg: FeaturesConfig,
@@ -133,26 +314,7 @@ def build_feature_table(
         kind="mergesort",
     ).reset_index(drop=True)
 
-    elo_tracker = EloTracker(
-        initial_elo=cfg.elo_initial,
-        k_base=cfg.elo_k_base,
-        surface_weight=cfg.elo_surface_weight,
-    )
-    rate_tracker = PlayerRateTracker(
-        short_half_life_days=cfg.ewma_short_half_life_days,
-        med_half_life_days=cfg.ewma_half_life_days,
-        long_half_life_days=cfg.ewma_long_half_life_days,
-        prior_strength_svpt=cfg.eb_prior_strength_svpt,
-        short_prior_strength_svpt=cfg.eb_short_prior_strength_svpt,
-        recent_matches_window=cfg.recent_matches_window,
-        recent_prior_strength_svpt=cfg.eb_recent_prior_strength_svpt,
-    )
-    court_tracker = CourtSpeedTracker(
-        prior_matches=cfg.court_speed_prior_matches,
-        year_decay=cfg.court_speed_year_decay,
-        same_tourney_prior_matches=cfg.same_tourney_prior_matches,
-    )
-
+    elo_tracker, rate_tracker, court_tracker = _init_trackers(cfg)
     rows: list[dict[str, Any]] = []
 
     for rec in ordered.itertuples(index=False):
@@ -170,11 +332,9 @@ def build_feature_table(
         # 1. Extract strictly pre-match state before any update
         w_elo = elo_tracker.get_pre_match(tour, w_id, surface, match_ordinal)
         l_elo = elo_tracker.get_pre_match(tour, l_id, surface, match_ordinal)
-
         w_rates = rate_tracker.get_pre_match(tour, w_id, surface, match_ordinal)
         l_rates = rate_tracker.get_pre_match(tour, l_id, surface, match_ordinal)
-        base = rate_tracker.get_tour_surface_baseline(tour, surface)
-
+        base = rate_tracker.get_tour_surface_baseline(tour, surface, match_ordinal)
         court = court_tracker.get_pre_match(
             tour=tour,
             tourney_id=tourney_id,
@@ -182,178 +342,125 @@ def build_feature_table(
             surface=surface,
             indoor=indoor,
             season_year=season_year,
+            match_ordinal=match_ordinal,
         )
-
         w_vs_l = _matchup_interaction(w_rates, l_rates, base)
         l_vs_w = _matchup_interaction(l_rates, w_rates, base)
 
         # 2. Symmetrize winner/loser into Player A vs Player B
-        swap = _deterministic_swap(match_id)
-        if not swap:
-            a_id, b_id = w_id, l_id
-            a_name, b_name = str(rec.winner_name), str(rec.loser_name)
-            a_hand, b_hand = str(rec.winner_hand), str(rec.loser_hand)
-            a_ht, b_ht = _safe_float(rec.winner_ht), _safe_float(rec.loser_ht)
-            a_age, b_age = _safe_float(rec.winner_age), _safe_float(rec.loser_age)
-            a_rank, b_rank = _safe_float(rec.winner_rank), _safe_float(rec.loser_rank)
-            a_elo, b_elo = w_elo, l_elo
-            a_rates, b_rates = w_rates, l_rates
-            a_inter, b_inter = w_vs_l, l_vs_w
-            a_won = 1
-            t_a_ace, t_b_ace = _safe_float(rec.w_ace), _safe_float(rec.l_ace)
-            t_a_df, t_b_df = _safe_float(rec.w_df), _safe_float(rec.l_df)
-            t_a_svpt, t_b_svpt = _safe_float(rec.w_svpt), _safe_float(rec.l_svpt)
-            t_a_ace_r, t_b_ace_r = _safe_float(rec.w_ace_rate), _safe_float(rec.l_ace_rate)
-            t_a_df_r, t_b_df_r = _safe_float(rec.w_df_rate), _safe_float(rec.l_df_rate)
-            t_a_spw_r, t_b_spw_r = _safe_float(rec.w_spw_rate), _safe_float(rec.l_spw_rate)
-            ml_a, ml_b = _safe_float(rec.ml_odds_winner), _safe_float(rec.ml_odds_loser)
-        else:
-            a_id, b_id = l_id, w_id
-            a_name, b_name = str(rec.loser_name), str(rec.winner_name)
-            a_hand, b_hand = str(rec.loser_hand), str(rec.winner_hand)
-            a_ht, b_ht = _safe_float(rec.loser_ht), _safe_float(rec.winner_ht)
-            a_age, b_age = _safe_float(rec.loser_age), _safe_float(rec.winner_age)
-            a_rank, b_rank = _safe_float(rec.loser_rank), _safe_float(rec.winner_rank)
-            a_elo, b_elo = l_elo, w_elo
-            a_rates, b_rates = l_rates, w_rates
-            a_inter, b_inter = l_vs_w, w_vs_l
-            a_won = 0
-            t_a_ace, t_b_ace = _safe_float(rec.l_ace), _safe_float(rec.w_ace)
-            t_a_df, t_b_df = _safe_float(rec.l_df), _safe_float(rec.w_df)
-            t_a_svpt, t_b_svpt = _safe_float(rec.l_svpt), _safe_float(rec.w_svpt)
-            t_a_ace_r, t_b_ace_r = _safe_float(rec.l_ace_rate), _safe_float(rec.w_ace_rate)
-            t_a_df_r, t_b_df_r = _safe_float(rec.l_df_rate), _safe_float(rec.w_df_rate)
-            t_a_spw_r, t_b_spw_r = _safe_float(rec.l_spw_rate), _safe_float(rec.w_spw_rate)
-            ml_a, ml_b = _safe_float(rec.ml_odds_loser), _safe_float(rec.ml_odds_winner)
-
-        a_log_rank = _safe_log_rank(a_rank)
-        b_log_rank = _safe_log_rank(b_rank)
-        elo_diff = a_elo["elo_blended"] - b_elo["elo_blended"]
-
-        row: dict[str, Any] = {
-            "match_id": match_id,
-            "tour": tour,
-            "season_year": season_year,
-            "tourney_date": rec.tourney_date,
-            "tourney_id": tourney_id,
-            "tourney_name": tourney_name,
-            "surface": surface,
-            "indoor": indoor,
-            "is_indoor": 1 if indoor == "I" else 0,
-            "tourney_tier": str(rec.tourney_tier),
-            "round": str(rec.round),
-            "round_order": int(rec.round_order),
-            "draw_size": _safe_float(rec.draw_size),
-            "is_bo3": bool(rec.is_bo3),
-            "is_completed": bool(rec.is_completed),
-            "use_for_rate_history": bool(rec.use_for_rate_history),
-            "use_for_bo3_eval": bool(rec.use_for_bo3_eval),
-            "player_a_id": a_id,
-            "player_b_id": b_id,
-            "player_a_name": a_name,
-            "player_b_name": b_name,
-            "a_is_lefty": 1 if a_hand == "L" else 0,
-            "b_is_lefty": 1 if b_hand == "L" else 0,
-            "same_hand": 1 if (a_hand in {"R", "L"} and a_hand == b_hand) else 0,
-            "a_ht": a_ht,
-            "b_ht": b_ht,
-            "ht_diff_a_minus_b": a_ht - b_ht,
-            "a_age": a_age,
-            "b_age": b_age,
-            "a_log_rank": a_log_rank,
-            "b_log_rank": b_log_rank,
-            "log_rank_diff": a_log_rank - b_log_rank,
-            "elo_blended_diff": elo_diff,
-            "abs_elo_blended_diff": abs(elo_diff),
-            "elo_surface_diff": a_elo["elo_surface"] - b_elo["elo_surface"],
-            "elo_win_prob_a": EloTracker.expected_win_prob(
-                a_elo["elo_blended"], b_elo["elo_blended"]
-            ),
-            "base_tour_surf_ace_rate": base["ace_rate"],
-            "base_tour_surf_df_rate": base["df_rate"],
-            "base_tour_surf_spw_rate": base["spw_rate"],
+        w_side = {
+            "id": w_id,
+            "name": str(rec.winner_name),
+            "hand": str(rec.winner_hand),
+            "ht": _safe_float(rec.winner_ht),
+            "age": _safe_float(rec.winner_age),
+            "rank": _safe_float(rec.winner_rank),
+            "elo": w_elo,
+            "rates": w_rates,
+            "inter": w_vs_l,
+            "won": 1,
+            "ace": _safe_float(rec.w_ace),
+            "df": _safe_float(rec.w_df),
+            "svpt": _safe_float(rec.w_svpt),
+            "ace_r": _safe_float(rec.w_ace_rate),
+            "df_r": _safe_float(rec.w_df_rate),
+            "spw_r": _safe_float(rec.w_spw_rate),
+            "ml": _safe_float(rec.ml_odds_winner),
         }
+        l_side = {
+            "id": l_id,
+            "name": str(rec.loser_name),
+            "hand": str(rec.loser_hand),
+            "ht": _safe_float(rec.loser_ht),
+            "age": _safe_float(rec.loser_age),
+            "rank": _safe_float(rec.loser_rank),
+            "elo": l_elo,
+            "rates": l_rates,
+            "inter": l_vs_w,
+            "won": 0,
+            "ace": _safe_float(rec.l_ace),
+            "df": _safe_float(rec.l_df),
+            "svpt": _safe_float(rec.l_svpt),
+            "ace_r": _safe_float(rec.l_ace_rate),
+            "df_r": _safe_float(rec.l_df_rate),
+            "spw_r": _safe_float(rec.l_spw_rate),
+            "ml": _safe_float(rec.ml_odds_loser),
+        }
+        a_side, b_side = (l_side, w_side) if _deterministic_swap(match_id) else (w_side, l_side)
 
-        for k, v in a_elo.items():
-            row[f"a_{k}"] = v
-        for k, v in b_elo.items():
-            row[f"b_{k}"] = v
-        for k, v in a_rates.items():
-            row[f"a_{k}"] = v
-        for k, v in b_rates.items():
-            row[f"b_{k}"] = v
-        for k, v in a_inter.items():
-            row[f"a_{k}"] = v
-        for k, v in b_inter.items():
-            row[f"b_{k}"] = v
-        for k, v in court.items():
-            row[k] = v
-
-        row.update(
+        shared = _assemble_match_feature_row(
+            tour=tour,
+            season_year=season_year,
+            tourney_date=rec.tourney_date,
+            tourney_name=tourney_name,
+            surface=surface,
+            indoor=indoor,
+            tourney_tier=str(rec.tourney_tier),
+            round_name=str(rec.round),
+            round_order=int(rec.round_order),
+            draw_size=_safe_float(rec.draw_size),
+            a_id=a_side["id"],
+            b_id=b_side["id"],
+            a_name=a_side["name"],
+            b_name=b_side["name"],
+            a_hand=a_side["hand"],
+            b_hand=b_side["hand"],
+            a_ht=a_side["ht"],
+            b_ht=b_side["ht"],
+            a_age=a_side["age"],
+            b_age=b_side["age"],
+            a_rank=a_side["rank"],
+            b_rank=b_side["rank"],
+            a_elo=a_side["elo"],
+            b_elo=b_side["elo"],
+            a_rates=a_side["rates"],
+            b_rates=b_side["rates"],
+            a_inter=a_side["inter"],
+            b_inter=b_side["inter"],
+            base=base,
+            court=court,
+        )
+        rows.append(
             {
-                "ml_odds_a": ml_a,
-                "ml_odds_b": ml_b,
+                "match_id": match_id,
+                "tourney_id": tourney_id,
+                "is_bo3": bool(rec.is_bo3),
+                "is_completed": bool(rec.is_completed),
+                "use_for_rate_history": bool(rec.use_for_rate_history),
+                "use_for_bo3_eval": bool(rec.use_for_bo3_eval),
+                **shared,
+                "ml_odds_a": a_side["ml"],
+                "ml_odds_b": b_side["ml"],
                 "ml_odds_source": rec.ml_odds_source,
-                "target_a_won": a_won,
-                "target_a_aces": t_a_ace,
-                "target_b_aces": t_b_ace,
-                "target_total_aces": t_a_ace + t_b_ace,
-                "target_a_df": t_a_df,
-                "target_b_df": t_b_df,
-                "target_total_df": t_a_df + t_b_df,
-                "target_a_svpt": t_a_svpt,
-                "target_b_svpt": t_b_svpt,
-                "target_a_ace_rate": t_a_ace_r,
-                "target_b_ace_rate": t_b_ace_r,
-                "target_a_df_rate": t_a_df_r,
-                "target_b_df_rate": t_b_df_r,
-                "target_a_spw_rate": t_a_spw_r,
-                "target_b_spw_rate": t_b_spw_r,
+                "target_a_won": a_side["won"],
+                "target_a_aces": a_side["ace"],
+                "target_b_aces": b_side["ace"],
+                "target_total_aces": a_side["ace"] + b_side["ace"],
+                "target_a_df": a_side["df"],
+                "target_b_df": b_side["df"],
+                "target_total_df": a_side["df"] + b_side["df"],
+                "target_a_svpt": a_side["svpt"],
+                "target_b_svpt": b_side["svpt"],
+                "target_a_ace_rate": a_side["ace_r"],
+                "target_b_ace_rate": b_side["ace_r"],
+                "target_a_df_rate": a_side["df_r"],
+                "target_b_df_rate": b_side["df_r"],
+                "target_a_spw_rate": a_side["spw_r"],
+                "target_b_spw_rate": b_side["spw_r"],
             }
         )
-        rows.append(row)
 
         # 3. Update online state strictly AFTER feature extraction
-        elo_tracker.update(tour, w_id, l_id, surface, match_ordinal)
-
-        if bool(rec.use_for_rate_history):
-            rate_tracker.update_match(
-                tour=tour,
-                surface=surface,
-                match_ordinal=match_ordinal,
-                w_id=w_id,
-                l_id=l_id,
-                w_svpt=float(rec.w_svpt),
-                w_ace=float(rec.w_ace),
-                w_df=float(rec.w_df),
-                w_1st_in=float(rec.w_1stIn),
-                w_1st_won=float(rec.w_1stWon),
-                w_2nd_won=float(rec.w_2ndWon),
-                l_svpt=float(rec.l_svpt),
-                l_ace=float(rec.l_ace),
-                l_df=float(rec.l_df),
-                l_1st_in=float(rec.l_1stIn),
-                l_1st_won=float(rec.l_1stWon),
-                l_2nd_won=float(rec.l_2ndWon),
-            )
-            match_ace_rate = 0.5 * (float(rec.w_ace_rate) + float(rec.l_ace_rate))
-            match_df_rate = 0.5 * (float(rec.w_df_rate) + float(rec.l_df_rate))
-            match_spw_rate = 0.5 * (float(rec.w_spw_rate) + float(rec.l_spw_rate))
-            expected_match_ace = 0.5 * (
-                w_vs_l["expected_ace_rate_prior"] + l_vs_w["expected_ace_rate_prior"]
-            )
-            court_tracker.update(
-                tour=tour,
-                tourney_id=tourney_id,
-                tourney_name=tourney_name,
-                surface=surface,
-                indoor=indoor,
-                season_year=season_year,
-                match_ace_rate=match_ace_rate,
-                match_df_rate=match_df_rate,
-                match_spw_rate=match_spw_rate,
-                expected_match_ace_rate=expected_match_ace,
-            )
+        expected_match_ace = 0.5 * (
+            w_vs_l["expected_ace_rate_prior"] + l_vs_w["expected_ace_rate_prior"]
+        )
+        _update_trackers_from_record(
+            rec,
+            elo_tracker=elo_tracker,
+            rate_tracker=rate_tracker,
+            court_tracker=court_tracker,
+            expected_match_ace=expected_match_ace,
+        )
 
     return pd.DataFrame(rows)
 

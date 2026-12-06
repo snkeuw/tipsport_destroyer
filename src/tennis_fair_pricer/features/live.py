@@ -3,7 +3,6 @@
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import joblib
 import pandas as pd
@@ -12,7 +11,13 @@ from tennis_fair_pricer.config import FeaturesConfig
 from tennis_fair_pricer.data.clean import ROUND_ORDER
 from tennis_fair_pricer.features.court_speed import CourtSpeedTracker
 from tennis_fair_pricer.features.elo import EloTracker
-from tennis_fair_pricer.features.pipeline import _matchup_interaction, _safe_float, _safe_log_rank
+from tennis_fair_pricer.features.pipeline import (
+    _assemble_match_feature_row,
+    _init_trackers,
+    _matchup_interaction,
+    _safe_float,
+    _update_trackers_from_record,
+)
 from tennis_fair_pricer.features.rates import PlayerRateTracker
 
 LIVE_CONTEXT_ARTIFACT_NAME = "live_context.joblib"
@@ -68,37 +73,13 @@ class LiveFeatureContext:
             kind="mergesort",
         ).reset_index(drop=True)
 
-        elo_tracker = EloTracker(
-            initial_elo=cfg.elo_initial,
-            k_base=cfg.elo_k_base,
-            surface_weight=cfg.elo_surface_weight,
-        )
-        rate_tracker = PlayerRateTracker(
-            short_half_life_days=cfg.ewma_short_half_life_days,
-            med_half_life_days=cfg.ewma_half_life_days,
-            long_half_life_days=cfg.ewma_long_half_life_days,
-            prior_strength_svpt=cfg.eb_prior_strength_svpt,
-            short_prior_strength_svpt=cfg.eb_short_prior_strength_svpt,
-            recent_matches_window=cfg.recent_matches_window,
-            recent_prior_strength_svpt=cfg.eb_recent_prior_strength_svpt,
-        )
-        court_tracker = CourtSpeedTracker(
-            prior_matches=cfg.court_speed_prior_matches,
-            year_decay=cfg.court_speed_year_decay,
-            same_tourney_prior_matches=cfg.same_tourney_prior_matches,
-        )
-
+        elo_tracker, rate_tracker, court_tracker = _init_trackers(cfg)
         player_meta: dict[tuple[str, str], PlayerMeta] = {}
         tourney_sets: dict[str, set[str]] = {}
 
         for rec in ordered.itertuples(index=False):
             tour = str(rec.tour)
-            surface = str(rec.surface)
-            indoor = str(rec.indoor)
-            tourney_id = str(rec.tourney_id)
             tourney_name = str(rec.tourney_name)
-            season_year = int(rec.season_year)
-            match_ordinal = rec.tourney_date.toordinal()
             w_id = str(rec.winner_id)
             l_id = str(rec.loser_id)
 
@@ -146,49 +127,7 @@ class LiveFeatureContext:
                     matches_played=prev_cnt + 1,
                 )
 
-            if bool(rec.use_for_rate_history):
-                w_rates = rate_tracker.get_pre_match(tour, w_id, surface, match_ordinal)
-                l_rates = rate_tracker.get_pre_match(tour, l_id, surface, match_ordinal)
-                base = rate_tracker.get_tour_surface_baseline(tour, surface)
-                w_vs_l = _matchup_interaction(w_rates, l_rates, base)
-                l_vs_w = _matchup_interaction(l_rates, w_rates, base)
-                expected_match_ace = 0.5 * (
-                    w_vs_l["expected_ace_rate_prior"] + l_vs_w["expected_ace_rate_prior"]
-                )
-
-                rate_tracker.update_match(
-                    tour=tour,
-                    surface=surface,
-                    match_ordinal=match_ordinal,
-                    w_id=w_id,
-                    l_id=l_id,
-                    w_svpt=float(rec.w_svpt),
-                    w_ace=float(rec.w_ace),
-                    w_df=float(rec.w_df),
-                    w_1st_in=float(rec.w_1stIn),
-                    w_1st_won=float(rec.w_1stWon),
-                    w_2nd_won=float(rec.w_2ndWon),
-                    l_svpt=float(rec.l_svpt),
-                    l_ace=float(rec.l_ace),
-                    l_df=float(rec.l_df),
-                    l_1st_in=float(rec.l_1stIn),
-                    l_1st_won=float(rec.l_1stWon),
-                    l_2nd_won=float(rec.l_2ndWon),
-                )
-                court_tracker.update(
-                    tour=tour,
-                    tourney_id=tourney_id,
-                    tourney_name=tourney_name,
-                    surface=surface,
-                    indoor=indoor,
-                    season_year=season_year,
-                    match_ace_rate=0.5 * (float(rec.w_ace_rate) + float(rec.l_ace_rate)),
-                    match_df_rate=0.5 * (float(rec.w_df_rate) + float(rec.l_df_rate)),
-                    match_spw_rate=0.5 * (float(rec.w_spw_rate) + float(rec.l_spw_rate)),
-                    expected_match_ace_rate=expected_match_ace,
-                )
-
-            elo_tracker.update(tour, w_id, l_id, surface, match_ordinal)
+            _update_trackers_from_record(rec, elo_tracker, rate_tracker, court_tracker)
 
         as_of_date = ordered["tourney_date"].max()
         tourneys_by_tour = {t: sorted(names) for t, names in tourney_sets.items()}
@@ -280,7 +219,7 @@ class LiveFeatureContext:
 
         a_rates = self.rate_tracker.get_pre_match(tour_u, meta_a.player_id, surface, match_ordinal)
         b_rates = self.rate_tracker.get_pre_match(tour_u, meta_b.player_id, surface, match_ordinal)
-        base = self.rate_tracker.get_tour_surface_baseline(tour_u, surface)
+        base = self.rate_tracker.get_tour_surface_baseline(tour_u, surface, match_ordinal)
 
         court = self.court_tracker.get_pre_match(
             tour=tour_u,
@@ -289,68 +228,44 @@ class LiveFeatureContext:
             surface=surface,
             indoor=indoor,
             season_year=season_year,
+            match_ordinal=match_ordinal,
         )
 
         a_inter = _matchup_interaction(a_rates, b_rates, base)
         b_inter = _matchup_interaction(b_rates, a_rates, base)
 
-        a_log_rank = _safe_log_rank(meta_a.last_rank)
-        b_log_rank = _safe_log_rank(meta_b.last_rank)
-        elo_diff = a_elo["elo_blended"] - b_elo["elo_blended"]
-
-        row: dict[str, Any] = {
-            "tour": tour_u,
-            "season_year": season_year,
-            "tourney_date": target_date,
-            "tourney_name": tourney_name,
-            "surface": surface,
-            "indoor": indoor,
-            "is_indoor": 1 if indoor == "I" else 0,
-            "tourney_tier": tourney_tier,
-            "round": round_name,
-            "round_order": ROUND_ORDER.get(round_name, 3),
-            "draw_size": float(draw_size),
-            "player_a_id": meta_a.player_id,
-            "player_b_id": meta_b.player_id,
-            "player_a_name": meta_a.name,
-            "player_b_name": meta_b.name,
-            "a_is_lefty": 1 if meta_a.hand == "L" else 0,
-            "b_is_lefty": 1 if meta_b.hand == "L" else 0,
-            "same_hand": 1 if (meta_a.hand in {"R", "L"} and meta_a.hand == meta_b.hand) else 0,
-            "a_ht": meta_a.ht,
-            "b_ht": meta_b.ht,
-            "ht_diff_a_minus_b": meta_a.ht - meta_b.ht,
-            "a_age": meta_a.age,
-            "b_age": meta_b.age,
-            "a_log_rank": a_log_rank,
-            "b_log_rank": b_log_rank,
-            "log_rank_diff": a_log_rank - b_log_rank,
-            "elo_blended_diff": elo_diff,
-            "abs_elo_blended_diff": abs(elo_diff),
-            "elo_surface_diff": a_elo["elo_surface"] - b_elo["elo_surface"],
-            "elo_win_prob_a": EloTracker.expected_win_prob(
-                a_elo["elo_blended"], b_elo["elo_blended"]
-            ),
-            "base_tour_surf_ace_rate": base["ace_rate"],
-            "base_tour_surf_df_rate": base["df_rate"],
-            "base_tour_surf_spw_rate": base["spw_rate"],
-        }
-
-        for k, v in a_elo.items():
-            row[f"a_{k}"] = v
-        for k, v in b_elo.items():
-            row[f"b_{k}"] = v
-        for k, v in a_rates.items():
-            row[f"a_{k}"] = v
-        for k, v in b_rates.items():
-            row[f"b_{k}"] = v
-        for k, v in a_inter.items():
-            row[f"a_{k}"] = v
-        for k, v in b_inter.items():
-            row[f"b_{k}"] = v
-        for k, v in court.items():
-            row[k] = v
-
+        row = _assemble_match_feature_row(
+            tour=tour_u,
+            season_year=season_year,
+            tourney_date=target_date,
+            tourney_name=tourney_name,
+            surface=surface,
+            indoor=indoor,
+            tourney_tier=tourney_tier,
+            round_name=round_name,
+            round_order=ROUND_ORDER.get(round_name, 3),
+            draw_size=float(draw_size),
+            a_id=meta_a.player_id,
+            b_id=meta_b.player_id,
+            a_name=meta_a.name,
+            b_name=meta_b.name,
+            a_hand=meta_a.hand,
+            b_hand=meta_b.hand,
+            a_ht=meta_a.ht,
+            b_ht=meta_b.ht,
+            a_age=meta_a.age,
+            b_age=meta_b.age,
+            a_rank=meta_a.last_rank,
+            b_rank=meta_b.last_rank,
+            a_elo=a_elo,
+            b_elo=b_elo,
+            a_rates=a_rates,
+            b_rates=b_rates,
+            a_inter=a_inter,
+            b_inter=b_inter,
+            base=base,
+            court=court,
+        )
         return pd.DataFrame([row]), meta_a, meta_b
 
     def save(self, path: Path | str) -> Path:

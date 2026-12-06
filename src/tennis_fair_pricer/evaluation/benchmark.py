@@ -10,7 +10,7 @@ import pandas as pd
 from tennis_fair_pricer.features.live import LiveFeatureContext
 from tennis_fair_pricer.models.structural import StructuralPricerModel
 from tennis_fair_pricer.pricing.odds import devig_probs
-from tennis_fair_pricer.pricing.pricer import price_match_distribution
+from tennis_fair_pricer.pricing.pricer import price_upcoming_match
 
 REQUIRED_BENCHMARK_COLS: set[str] = {
     "tour",
@@ -91,7 +91,9 @@ def compare_to_benchmark_csv(
         cache_key = (tour, player_a, player_b, surface, tourney_name, indoor, match_date, ml_odds)
         cached = match_cache.get(cache_key)
         if cached is None:
-            feat_row, meta_a, meta_b = live_ctx.build_upcoming_match_row(
+            cached = price_upcoming_match(
+                model=model,
+                live_ctx=live_ctx,
                 tour=tour,
                 player_a=player_a,
                 player_b=player_b,
@@ -100,19 +102,10 @@ def compare_to_benchmark_csv(
                 indoor=indoor,
                 match_date=match_date,
                 allow_unknown=allow_unknown,
+                ml_odds=ml_odds,
+                n_paths=n_paths,
+                seed=seed + idx,
             )
-            dist = model.predict_match_distribution(
-                feat_row, n_paths=n_paths, seed=seed + idx, ml_odds=ml_odds
-            )
-            priced = price_match_distribution(
-                dist=dist,
-                player_a=meta_a.name,
-                player_b=meta_b.name,
-                surface=surface,
-                tourney_name=tourney_name,
-                indoor=indoor,
-            )
-            cached = (dist, priced)
             match_cache[cache_key] = cached
 
         dist, priced = cached

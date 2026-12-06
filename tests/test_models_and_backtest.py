@@ -1,20 +1,17 @@
 """Synthetic end-to-end tests for stacked rate models, baselines, metrics, and backtest."""
 
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from tennis_fair_pricer.config import FeaturesConfig
-from tennis_fair_pricer.data import clean_matches
-from tennis_fair_pricer.data.ingest import REQUIRED_RAW_COLUMNS
 from tennis_fair_pricer.evaluation import (
     discrete_crps,
     discrete_nll,
     evaluate_predictions,
     randomized_pit,
 )
-from tennis_fair_pricer.features import build_feature_table
 from tennis_fair_pricer.models import (
     RATE_FEATURE_COLS,
     DirectLightGBMBaseline,
@@ -23,98 +20,14 @@ from tennis_fair_pricer.models import (
     beta_binomial_pmf,
     stack_server_returner,
 )
+from tennis_fair_pricer.models.rate_models import _compute_sample_weights
 
 
-def _make_synthetic_features(n_matches: int = 160, seed: int = 123) -> pd.DataFrame:
-    rng = np.random.default_rng(seed)
-    rows = []
-    players = [f"P{i}" for i in range(1, 13)]
-
-    for idx in range(n_matches):
-        w_idx, l_idx = rng.choice(len(players), size=2, replace=False)
-        tour = "ATP" if idx % 2 == 0 else "WTA"
-        year = 2022 if idx < n_matches * 0.7 else 2023
-        surface = "Hard" if idx % 3 != 0 else "Clay"
-        w_svpt = int(rng.integers(55, 95))
-        l_svpt = int(rng.integers(55, 95))
-        w_1st_in = int(0.62 * w_svpt)
-        l_1st_in = int(0.60 * l_svpt)
-        w_ace = int(rng.binomial(w_svpt, 0.08 if tour == "ATP" else 0.04))
-        l_ace = int(rng.binomial(l_svpt, 0.07 if tour == "ATP" else 0.035))
-        w_df = int(rng.binomial(w_svpt, 0.04))
-        l_df = int(rng.binomial(l_svpt, 0.05))
-
-        row = {col: None for col in REQUIRED_RAW_COLUMNS}
-        row.update(
-            {
-                "tourney_id": f"{year}-{100 + idx // 8}",
-                "tourney_name": f"Tourney_{idx // 8}",
-                "surface": surface,
-                "draw_size": 32,
-                "tourney_level": "250",
-                "indoor": "O",
-                "tourney_date": year * 10000 + 101 + (idx // 8) * 7,
-                "match_num": (idx % 8) + 1,
-                "winner_id": players[w_idx],
-                "winner_name": f"Player_{players[w_idx]}",
-                "winner_hand": "R",
-                "winner_ht": 188 if tour == "ATP" else 174,
-                "winner_ioc": "USA",
-                "winner_age": 24.0,
-                "winner_rank": int(w_idx + 1),
-                "winner_rank_points": 2000,
-                "loser_id": players[l_idx],
-                "loser_name": f"Player_{players[l_idx]}",
-                "loser_hand": "L" if l_idx % 4 == 0 else "R",
-                "loser_ht": 184 if tour == "ATP" else 172,
-                "loser_ioc": "ESP",
-                "loser_age": 25.0,
-                "loser_rank": int(l_idx + 1),
-                "loser_rank_points": 1800,
-                "score": "6-4 6-4",
-                "best_of": 3,
-                "round": "R32",
-                "minutes": 90,
-                "w_ace": w_ace,
-                "w_df": w_df,
-                "w_svpt": w_svpt,
-                "w_1stIn": w_1st_in,
-                "w_1stWon": int(0.72 * w_1st_in),
-                "w_2ndWon": int(0.50 * (w_svpt - w_1st_in)),
-                "w_SvGms": 10,
-                "w_bpSaved": 2,
-                "w_bpFaced": 3,
-                "l_ace": l_ace,
-                "l_df": l_df,
-                "l_svpt": l_svpt,
-                "l_1stIn": l_1st_in,
-                "l_1stWon": int(0.65 * l_1st_in),
-                "l_2ndWon": int(0.45 * (l_svpt - l_1st_in)),
-                "l_SvGms": 10,
-                "l_bpSaved": 2,
-                "l_bpFaced": 5,
-                "tour": tour,
-                "season_year": year,
-                "source_file": "synth.csv",
-            }
-        )
-        rows.append(row)
-
-    silver = clean_matches(pd.DataFrame(rows))
-    cfg = FeaturesConfig(
-        elo_initial=1500.0,
-        elo_k_base=32.0,
-        elo_surface_weight=0.5,
-        ewma_half_life_days=180.0,
-        eb_prior_strength_svpt=300.0,
-        court_speed_prior_matches=30,
-    )
-    return build_feature_table(silver, cfg)
-
-
-def test_stack_server_returner_exact_symmetry() -> None:
+def test_stack_server_returner_exact_symmetry(
+    synthetic_dataset_factory: Callable[..., tuple[pd.DataFrame, pd.DataFrame]],
+) -> None:
     """Swapping Player A and Player B in a match mirrors stacked server/returner rows."""
-    feat = _make_synthetic_features(n_matches=20)
+    _, feat = synthetic_dataset_factory(n_matches=20, seed=123, n_players=12, tourney_group_size=8)
     row = feat.iloc[[15]].copy()
 
     swapped = row.copy()
@@ -167,9 +80,12 @@ def test_evaluation_metrics_proper_scoring_sanity() -> None:
     assert summary["ece"] < 0.05
 
 
-def test_structural_and_baselines_fit_predict_and_persist(tmp_path: Path) -> None:
+def test_structural_and_baselines_fit_predict_and_persist(
+    tmp_path: Path,
+    synthetic_dataset_factory: Callable[..., tuple[pd.DataFrame, pd.DataFrame]],
+) -> None:
     """All models fit on synthetic features, output valid PMFs, and save/load cleanly."""
-    feat = _make_synthetic_features(n_matches=160)
+    _, feat = synthetic_dataset_factory(n_matches=160, seed=123, n_players=12, tourney_group_size=8)
     train_df = feat[feat["season_year"] == 2022].reset_index(drop=True)
     val_df = feat[feat["season_year"] == 2023].iloc[:24].reset_index(drop=True)
     test_df = feat[feat["season_year"] == 2023].iloc[24:].reset_index(drop=True)
@@ -204,3 +120,21 @@ def test_structural_and_baselines_fit_predict_and_persist(tmp_path: Path) -> Non
     struct_lgbm.save(artifact_path)
     reloaded = StructuralPricerModel.load(artifact_path)
     assert reloaded.kappas == struct_lgbm.kappas
+
+
+def test_compute_sample_weights_recency_decay() -> None:
+    """Training sample weights decay by 0.5x per half-life years from max train date."""
+    df = pd.DataFrame(
+        {
+            "target_svpt": [100.0, 100.0, 80.0],
+            "tourney_date": ["2020-01-01", "2022-01-01", "2024-01-01"],
+            "season_year": [2020, 2022, 2024],
+        }
+    )
+    flat_w = _compute_sample_weights(df, recency_half_life_years=None)
+    np.testing.assert_allclose(flat_w, np.array([100.0, 100.0, 80.0]))
+
+    decayed_w = _compute_sample_weights(df, recency_half_life_years=2.0)
+    assert decayed_w[2] == 80.0  # newest row has age=0
+    assert 48.0 < decayed_w[1] < 52.0  # ~2 years old -> ~0.5 * 100
+    assert 24.0 < decayed_w[0] < 26.0  # ~4 years old -> ~0.25 * 100

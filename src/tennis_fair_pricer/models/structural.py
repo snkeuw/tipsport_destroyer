@@ -33,6 +33,8 @@ class MatchDistribution:
     p_df_a: float
     p_df_b: float
     market_calibrated: bool
+    win_prob_a: float
+    prob_three_sets: float
     svpt_a: np.ndarray
     svpt_b: np.ndarray
     aces_a: np.ndarray
@@ -83,23 +85,19 @@ def rao_blackwell_bb_pmf(
     beta = kappa * (1.0 - p_clip)
 
     max_u = int(unique_n.max()) if unique_n.size > 0 else 0
-    if max_u <= 250:
-        comb_slice = _get_log_comb_table(max_k, 250)[:, unique_n]
-    else:
-        ks_full = np.arange(max_k + 1, dtype=np.float64)[:, None]
-        ns_full = unique_n.astype(np.float64)[None, :]
-        valid = ks_full <= ns_full
-        k_safe = np.where(valid, ks_full, 0.0)
-        comb_slice = np.where(
-            valid,
-            gammaln(ns_full + 1.0) - gammaln(k_safe + 1.0) - gammaln(ns_full - k_safe + 1.0),
-            -np.inf,
-        )
-
     ks = np.arange(max_k + 1, dtype=np.float64)[:, None]
     ns = unique_n.astype(np.float64)[None, :]
     valid = ks <= ns
     k_safe = np.where(valid, ks, 0.0)
+    if max_u <= 250:
+        comb_slice = _get_log_comb_table(max_k, 250)[:, unique_n]
+    else:
+        comb_slice = np.where(
+            valid,
+            gammaln(ns + 1.0) - gammaln(k_safe + 1.0) - gammaln(ns - k_safe + 1.0),
+            -np.inf,
+        )
+
     log_pmf = (
         comb_slice
         + betaln(k_safe + alpha, np.maximum(0.0, ns - k_safe) + beta)
@@ -210,6 +208,7 @@ class StructuralPricerModel:
         model_type: Literal["lightgbm", "ridge"] = "lightgbm",
         min_serve_prob: float = 0.35,
         max_serve_prob: float = 0.85,
+        recency_half_life_years: float | None = None,
     ) -> "StructuralPricerModel":
         """Train per-tour rate models and estimate Beta-Binomial ``kappa`` on validation."""
         bundles: dict[str, TourRateModelBundle] = {}
@@ -226,6 +225,7 @@ class StructuralPricerModel:
                 train_df=tr_tour,
                 val_df=val_tour if not val_tour.empty else None,
                 model_type=model_type,
+                recency_half_life_years=recency_half_life_years,
             )
             bundles[tour] = bundle
 
@@ -246,9 +246,7 @@ class StructuralPricerModel:
 
             cal_bo3 = cal_df[cal_df["use_for_bo3_eval"]] if "use_for_bo3_eval" in cal_df else cal_df
             if not cal_bo3.empty:
-                cal_preds = bundle.predict_match_rates(
-                    cal_bo3, min_spw=min_serve_prob, max_spw=max_serve_prob
-                )
+                cal_preds = preds.loc[cal_bo3.index]
                 act_total = (
                     cal_bo3["target_a_svpt"].to_numpy(dtype=np.float64)
                     + cal_bo3["target_b_svpt"].to_numpy(dtype=np.float64)
@@ -271,6 +269,31 @@ class StructuralPricerModel:
             min_serve_prob=min_serve_prob,
             max_serve_prob=max_serve_prob,
         )
+
+    def _maybe_calibrate_spw(
+        self,
+        p_spw_a: float,
+        p_spw_b: float,
+        ml_odds: tuple[float, float] | None,
+        day_std: float,
+        margin_method: Literal["proportional", "power"],
+    ) -> tuple[float, float, bool]:
+        """Calibrate ``p_spw`` to Moneyline odds when valid ``(> 1.0)`` odds are supplied."""
+        if ml_odds is None:
+            return p_spw_a, p_spw_b, False
+        o_a, o_b = ml_odds
+        if not (np.isfinite(o_a) and np.isfinite(o_b) and o_a > 1.0 and o_b > 1.0):
+            return p_spw_a, p_spw_b, False
+        p_mkt_a, _ = devig_two_way_odds(o_a, o_b, method=margin_method)
+        pa, pb = calibrate_spw_to_moneyline(
+            p_spw_a,
+            p_spw_b,
+            target_win_prob_a=p_mkt_a,
+            min_prob=self.min_serve_prob,
+            max_prob=self.max_serve_prob,
+            spw_day_std=day_std,
+        )
+        return pa, pb, True
 
     def predict_match_distribution(
         self,
@@ -304,20 +327,9 @@ class StructuralPricerModel:
         p_df_b = float(rates["p_df_b"])
 
         day_std = self.spw_day_stds.get(tour, 0.0)
-        market_calibrated = False
-        if ml_odds is not None:
-            o_a, o_b = ml_odds
-            if o_a > 1.0 and o_b > 1.0:
-                p_mkt_a, _ = devig_two_way_odds(o_a, o_b, method=margin_method)
-                p_spw_a, p_spw_b = calibrate_spw_to_moneyline(
-                    p_spw_a,
-                    p_spw_b,
-                    target_win_prob_a=p_mkt_a,
-                    min_prob=self.min_serve_prob,
-                    max_prob=self.max_serve_prob,
-                    spw_day_std=day_std,
-                )
-                market_calibrated = True
+        p_spw_a, p_spw_b, market_calibrated = self._maybe_calibrate_spw(
+            p_spw_a, p_spw_b, ml_odds, day_std=day_std, margin_method=margin_method
+        )
 
         sim = simulate_bo3_matches(
             p_spw_a,
@@ -358,6 +370,8 @@ class StructuralPricerModel:
             p_df_a=p_df_a,
             p_df_b=p_df_b,
             market_calibrated=market_calibrated,
+            win_prob_a=sim.win_prob_a,
+            prob_three_sets=sim.prob_three_sets,
             svpt_a=sim.svpt_a,
             svpt_b=sim.svpt_b,
             aces_a=aces_a,
@@ -431,18 +445,13 @@ class StructuralPricerModel:
                 pa = float(spw_a_arr[local_i])
                 pb = float(spw_b_arr[local_i])
                 if has_odds and ml_a_arr is not None and ml_b_arr is not None:
-                    oa = float(ml_a_arr[local_i])
-                    ob = float(ml_b_arr[local_i])
-                    if np.isfinite(oa) and np.isfinite(ob) and oa > 1.0 and ob > 1.0:
-                        p_mkt, _ = devig_two_way_odds(oa, ob, method=margin_method)
-                        pa, pb = calibrate_spw_to_moneyline(
-                            pa,
-                            pb,
-                            target_win_prob_a=p_mkt,
-                            min_prob=self.min_serve_prob,
-                            max_prob=self.max_serve_prob,
-                            spw_day_std=day_std,
-                        )
+                    pa, pb, _ = self._maybe_calibrate_spw(
+                        pa,
+                        pb,
+                        (float(ml_a_arr[local_i]), float(ml_b_arr[local_i])),
+                        day_std=day_std,
+                        margin_method=margin_method,
+                    )
 
                 grid_key = (
                     round(pa * 200.0) / 200.0,

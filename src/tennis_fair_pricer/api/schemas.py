@@ -4,6 +4,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from tennis_fair_pricer.pricing.pricer import MatchPricingResult
+
 
 class HealthResponse(BaseModel):
     """Service readiness and loaded artifact status."""
@@ -74,97 +76,7 @@ class PriceRequest(BaseModel):
         return self
 
 
-class LineQuoteSchema(BaseModel):
-    """Half-line Over/Under quote."""
-
-    line: float
-    prob_over: float
-    prob_under: float
-    fair_odds_over: float
-    fair_odds_under: float
-    odds_over: float
-    odds_under: float
-
-
-class CountMarketSchema(BaseModel):
-    """Distribution summaries, main half-line, ladder, and discrete PMF."""
-
-    label: str
-    mean: float
-    median: int
-    std: float
-    q05: int
-    q10: int
-    q90: int
-    q95: int
-    main_line: LineQuoteSchema
-    ladder: list[LineQuoteSchema]
-    pmf: list[float]
-
-
-class HandicapQuoteSchema(BaseModel):
-    """Half-line handicap quote for Player A."""
-
-    line_a: float
-    prob_a_covers: float
-    prob_b_covers: float
-    fair_odds_a: float
-    fair_odds_b: float
-    odds_a: float
-    odds_b: float
-
-
-class HeadToHeadSchema(BaseModel):
-    """Coherent 3-way Most, 2-way DNB, and Handicap quotes."""
-
-    stat: str
-    prob_a_most: float
-    prob_tie: float
-    prob_b_most: float
-    fair_odds_3way: list[float]
-    odds_3way: list[float]
-    prob_a_dnb: float
-    prob_b_dnb: float
-    fair_odds_dnb: list[float]
-    odds_dnb: list[float]
-    main_handicap: HandicapQuoteSchema
-    handicap_ladder: list[HandicapQuoteSchema]
-
-
-class StatPricingBlockSchema(BaseModel):
-    """Full pricing block for one statistic (Aces or Double Faults)."""
-
-    stat: str
-    player_a: CountMarketSchema
-    player_b: CountMarketSchema
-    match_total: CountMarketSchema
-    head_to_head: HeadToHeadSchema
-
-
-class PriceResponse(BaseModel):
-    """Complete coherent fair-value pricing output for an upcoming BO3 match."""
-
-    tour: str
-    player_a: str
-    player_b: str
-    surface: str
-    tourney_name: str
-    indoor: str
-    market_calibrated: bool
-    margin: float
-    margin_method: str
-    p_spw_a: float
-    p_spw_b: float
-    p_ace_a: float
-    p_ace_b: float
-    p_df_a: float
-    p_df_b: float
-    expected_svpt_a: float
-    expected_svpt_b: float
-    sim_win_prob_a: float
-    prob_three_sets: float
-    aces: StatPricingBlockSchema
-    double_faults: StatPricingBlockSchema
+PriceResponse = MatchPricingResult
 
 
 class BacktestSummaryResponse(BaseModel):

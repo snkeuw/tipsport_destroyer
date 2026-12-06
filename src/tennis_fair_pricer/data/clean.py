@@ -179,6 +179,35 @@ def _attach_optional_odds(df: pd.DataFrame, odds_df: pd.DataFrame | None) -> pd.
     return df
 
 
+def _valid_side_stats(df: pd.DataFrame, prefix: str) -> pd.Series:
+    """Validate non-negativity and upper-bound invariants for one match side."""
+    ace = df[f"{prefix}_ace"]
+    df_cnt = df[f"{prefix}_df"]
+    svpt = df[f"{prefix}_svpt"]
+    first_in = df[f"{prefix}_1stIn"]
+    first_won = df[f"{prefix}_1stWon"]
+    second_won = df[f"{prefix}_2ndWon"]
+    return (
+        ace.notna()
+        & df_cnt.notna()
+        & svpt.notna()
+        & first_in.notna()
+        & first_won.notna()
+        & second_won.notna()
+        & (svpt > 0)
+        & (ace >= 0)
+        & (df_cnt >= 0)
+        & (first_in >= 0)
+        & (first_won >= 0)
+        & (second_won >= 0)
+        & (ace <= svpt)
+        & (df_cnt <= svpt)
+        & (first_in <= svpt)
+        & (first_won <= first_in)
+        & (second_won <= (svpt - first_in))
+    )
+
+
 def clean_matches(
     raw_df: pd.DataFrame,
     odds_df: pd.DataFrame | None = None,
@@ -262,44 +291,8 @@ def clean_matches(
             df[col] = pd.to_numeric(df[col], errors="coerce").astype("float64")
 
     # Serve stat sanity checks
-    w_valid = (
-        df["w_ace"].notna()
-        & df["w_df"].notna()
-        & df["w_svpt"].notna()
-        & df["w_1stIn"].notna()
-        & df["w_1stWon"].notna()
-        & df["w_2ndWon"].notna()
-        & (df["w_svpt"] > 0)
-        & (df["w_ace"] >= 0)
-        & (df["w_df"] >= 0)
-        & (df["w_1stIn"] >= 0)
-        & (df["w_1stWon"] >= 0)
-        & (df["w_2ndWon"] >= 0)
-        & (df["w_ace"] <= df["w_svpt"])
-        & (df["w_df"] <= df["w_svpt"])
-        & (df["w_1stIn"] <= df["w_svpt"])
-        & (df["w_1stWon"] <= df["w_1stIn"])
-        & (df["w_2ndWon"] <= (df["w_svpt"] - df["w_1stIn"]))
-    )
-    l_valid = (
-        df["l_ace"].notna()
-        & df["l_df"].notna()
-        & df["l_svpt"].notna()
-        & df["l_1stIn"].notna()
-        & df["l_1stWon"].notna()
-        & df["l_2ndWon"].notna()
-        & (df["l_svpt"] > 0)
-        & (df["l_ace"] >= 0)
-        & (df["l_df"] >= 0)
-        & (df["l_1stIn"] >= 0)
-        & (df["l_1stWon"] >= 0)
-        & (df["l_2ndWon"] >= 0)
-        & (df["l_ace"] <= df["l_svpt"])
-        & (df["l_df"] <= df["l_svpt"])
-        & (df["l_1stIn"] <= df["l_svpt"])
-        & (df["l_1stWon"] <= df["l_1stIn"])
-        & (df["l_2ndWon"] <= (df["l_svpt"] - df["l_1stIn"]))
-    )
+    w_valid = _valid_side_stats(df, "w")
+    l_valid = _valid_side_stats(df, "l")
     df["has_valid_stats"] = (w_valid & l_valid).astype(bool)
 
     df["is_bo3"] = (df["best_of"] == 3).astype(bool)

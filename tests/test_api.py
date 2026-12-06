@@ -1,15 +1,14 @@
 """Contract tests for FastAPI REST endpoints and Plotly dashboard figure builders."""
 
-import numpy as np
+from collections.abc import Callable
+
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
 from tennis_fair_pricer.api import create_app
 from tennis_fair_pricer.config import FeaturesConfig
-from tennis_fair_pricer.data import clean_matches
-from tennis_fair_pricer.data.ingest import REQUIRED_RAW_COLUMNS
-from tennis_fair_pricer.features import LiveFeatureContext, build_feature_table
+from tennis_fair_pricer.features import LiveFeatureContext
 from tennis_fair_pricer.models import StructuralPricerModel, beta_binomial_pmf
 from tennis_fair_pricer.pricing import price_count_pmf
 from tennis_fair_pricer.ui import (
@@ -20,87 +19,13 @@ from tennis_fair_pricer.ui import (
 )
 
 
-def _build_api_test_fixture() -> tuple[TestClient, dict]:
-    rng = np.random.default_rng(31)
-    rows = []
-    players = [f"P{i}" for i in range(1, 11)]
-
-    for idx in range(120):
-        w_idx, l_idx = rng.choice(len(players), size=2, replace=False)
-        tour = "ATP" if idx % 2 == 0 else "WTA"
-        year = 2022 if idx < 84 else 2023
-        w_svpt = int(rng.integers(55, 90))
-        l_svpt = int(rng.integers(55, 90))
-        w_1st_in = int(0.62 * w_svpt)
-        l_1st_in = int(0.60 * l_svpt)
-
-        row = {col: None for col in REQUIRED_RAW_COLUMNS}
-        row.update(
-            {
-                "tourney_id": f"{year}-{300 + idx // 6}",
-                "tourney_name": "City Open",
-                "surface": "Hard" if idx % 3 != 0 else "Clay",
-                "draw_size": 32,
-                "tourney_level": "250",
-                "indoor": "O",
-                "tourney_date": year * 10000 + 201 + (idx // 6) * 7,
-                "match_num": (idx % 6) + 1,
-                "winner_id": players[w_idx],
-                "winner_name": f"Player {players[w_idx]}",
-                "winner_hand": "R",
-                "winner_ht": 188 if tour == "ATP" else 174,
-                "winner_ioc": "USA",
-                "winner_age": 24.0,
-                "winner_rank": int(w_idx + 1),
-                "winner_rank_points": 2000,
-                "loser_id": players[l_idx],
-                "loser_name": f"Player {players[l_idx]}",
-                "loser_hand": "R",
-                "loser_ht": 184 if tour == "ATP" else 172,
-                "loser_ioc": "ESP",
-                "loser_age": 25.0,
-                "loser_rank": int(l_idx + 1),
-                "loser_rank_points": 1800,
-                "score": "6-4 6-4",
-                "best_of": 3,
-                "round": "R32",
-                "minutes": 90,
-                "w_ace": int(rng.binomial(w_svpt, 0.08 if tour == "ATP" else 0.04)),
-                "w_df": int(rng.binomial(w_svpt, 0.04)),
-                "w_svpt": w_svpt,
-                "w_1stIn": w_1st_in,
-                "w_1stWon": int(0.72 * w_1st_in),
-                "w_2ndWon": int(0.50 * (w_svpt - w_1st_in)),
-                "w_SvGms": 10,
-                "w_bpSaved": 2,
-                "w_bpFaced": 3,
-                "l_ace": int(rng.binomial(l_svpt, 0.07 if tour == "ATP" else 0.035)),
-                "l_df": int(rng.binomial(l_svpt, 0.05)),
-                "l_svpt": l_svpt,
-                "l_1stIn": l_1st_in,
-                "l_1stWon": int(0.65 * l_1st_in),
-                "l_2ndWon": int(0.45 * (l_svpt - l_1st_in)),
-                "l_SvGms": 10,
-                "l_bpSaved": 2,
-                "l_bpFaced": 5,
-                "tour": tour,
-                "season_year": year,
-                "source_file": "synth.csv",
-            }
-        )
-        rows.append(row)
-
-    silver = clean_matches(pd.DataFrame(rows))
-    cfg = FeaturesConfig(
-        elo_initial=1500.0,
-        elo_k_base=32.0,
-        elo_surface_weight=0.5,
-        ewma_half_life_days=180.0,
-        eb_prior_strength_svpt=300.0,
-        court_speed_prior_matches=30,
-    )
-    feat = build_feature_table(silver, cfg)
-    live_ctx = LiveFeatureContext.from_silver_df(silver, cfg)
+@pytest.fixture(scope="module")
+def api_client(
+    synthetic_dataset_factory: Callable[..., tuple[pd.DataFrame, pd.DataFrame]],
+    features_cfg: FeaturesConfig,
+) -> TestClient:
+    silver, feat = synthetic_dataset_factory(n_matches=120, seed=31)
+    live_ctx = LiveFeatureContext.from_silver_df(silver, features_cfg)
     model = StructuralPricerModel.fit(
         feat[feat["season_year"] == 2022].reset_index(drop=True),
         feat[feat["season_year"] == 2023].reset_index(drop=True),
@@ -126,12 +51,12 @@ def _build_api_test_fixture() -> tuple[TestClient, dict]:
         "walk_forward_metrics": [],
     }
     api_app = create_app(model=model, live_ctx=live_ctx, backtest_summary=summary)
-    return TestClient(api_app), summary
+    return TestClient(api_app)
 
 
-def test_health_players_and_tournaments_endpoints() -> None:
+def test_health_players_and_tournaments_endpoints(api_client: TestClient) -> None:
     """System and metadata endpoints return expected schemas and reject invalid tours."""
-    client, _ = _build_api_test_fixture()
+    client = api_client
 
     r_health = client.get("/health")
     assert r_health.status_code == 200
@@ -152,9 +77,9 @@ def test_health_players_and_tournaments_endpoints() -> None:
     assert client.get("/players", params={"tour": "CHALLENGER"}).status_code == 422
 
 
-def test_price_endpoint_pure_stats_and_market_informed() -> None:
+def test_price_endpoint_pure_stats_and_market_informed(api_client: TestClient) -> None:
     """POST /price serves coherent Pure-Stats and Market-Informed quotes."""
-    client, _ = _build_api_test_fixture()
+    client = api_client
 
     r_pure = client.post(
         "/price",
@@ -194,9 +119,9 @@ def test_price_endpoint_pure_stats_and_market_informed() -> None:
     assert main_q["odds_over"] < main_q["fair_odds_over"]
 
 
-def test_price_endpoint_validation_and_not_found() -> None:
+def test_price_endpoint_validation_and_not_found(api_client: TestClient) -> None:
     """Invalid requests return 422 and unknown players return 404."""
-    client, _ = _build_api_test_fixture()
+    client = api_client
 
     # Single ML odd without pair -> 422
     assert (
@@ -237,10 +162,9 @@ def test_price_endpoint_validation_and_not_found() -> None:
     )
 
 
-def test_backtest_summary_endpoint() -> None:
+def test_backtest_summary_endpoint(api_client: TestClient) -> None:
     """GET /backtest/summary returns holdout summary metrics."""
-    client, _ = _build_api_test_fixture()
-    res = client.get("/backtest/summary")
+    res = api_client.get("/backtest/summary")
     assert res.status_code == 200
     assert res.json()["holdout_years"] == "2025-2026"
 

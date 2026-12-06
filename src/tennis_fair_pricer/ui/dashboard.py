@@ -13,11 +13,7 @@ from tennis_fair_pricer.config import AppConfig, load_config
 from tennis_fair_pricer.evaluation.backtest import BACKTEST_SUMMARY_NAME, MODEL_ARTIFACT_NAME
 from tennis_fair_pricer.features import LIVE_CONTEXT_ARTIFACT_NAME, LiveFeatureContext
 from tennis_fair_pricer.models import StructuralPricerModel
-from tennis_fair_pricer.pricing import (
-    CountMarketPricing,
-    MatchPricingResult,
-    price_match_distribution,
-)
+from tennis_fair_pricer.pricing import CountMarketPricing, price_upcoming_match
 
 
 def build_pmf_figure(mkt: CountMarketPricing, title: str) -> go.Figure:
@@ -295,7 +291,11 @@ def _render_pricer_tab(
         st.warning("Please select two different players.")
         return
 
-    feat_row, meta_a, meta_b = ctx.build_upcoming_match_row(
+    ml_odds = (float(ml_a), float(ml_b)) if use_mkt else None
+    margin = float(margin_pct) / 100.0
+    _, priced = price_upcoming_match(
+        model=model,
+        live_ctx=ctx,
         tour=tour,
         player_a=player_a,
         player_b=player_b,
@@ -303,26 +303,12 @@ def _render_pricer_tab(
         tourney_name=tourney_name,
         indoor=indoor,
         round_name=round_name,
-    )
-    ml_odds = (float(ml_a), float(ml_b)) if use_mkt else None
-    margin = float(margin_pct) / 100.0
-    dist = model.predict_match_distribution(
-        feat_row,
-        n_paths=cfg.simulation.n_paths,
-        seed=cfg.simulation.random_seed,
         ml_odds=ml_odds,
-        margin_method=margin_method,  # type: ignore[arg-type]
-    )
-    priced: MatchPricingResult = price_match_distribution(
-        dist=dist,
-        player_a=meta_a.name,
-        player_b=meta_b.name,
-        surface=surface,
-        tourney_name=tourney_name,
-        indoor=indoor,
         ladder_steps=cfg.pricing.ladder_steps,
         margin=margin,
         margin_method=margin_method,  # type: ignore[arg-type]
+        n_paths=cfg.simulation.n_paths,
+        seed=cfg.simulation.random_seed,
     )
 
     st.divider()

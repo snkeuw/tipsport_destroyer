@@ -39,7 +39,12 @@ from tennis_fair_pricer.models import (
     prob_win_bo3,
     simulate_bo3_matches,
 )
-from tennis_fair_pricer.pricing import format_pricing_report, price_match_distribution
+from tennis_fair_pricer.pricing import format_pricing_report, price_upcoming_match
+
+ConfigOption = Annotated[
+    Path | None,
+    typer.Option("--config", "-c", help="Path to a YAML configuration file."),
+]
 
 app = typer.Typer(
     name="tennis-pricer",
@@ -74,24 +79,14 @@ def version() -> None:
 
 
 @app.command("show-config")
-def show_config(
-    config: Annotated[
-        Path | None,
-        typer.Option("--config", "-c", help="Path to a YAML configuration file."),
-    ] = None,
-) -> None:
+def show_config(config: ConfigOption = None) -> None:
     """Load, validate, and print the active configuration as formatted JSON."""
     cfg = _load_or_exit(config)
     typer.echo(cfg.model_dump_json(indent=2))
 
 
 @app.command()
-def ingest(
-    config: Annotated[
-        Path | None,
-        typer.Option("--config", "-c", help="Path to a YAML configuration file."),
-    ] = None,
-) -> None:
+def ingest(config: ConfigOption = None) -> None:
     """Ingest raw CSVs, clean to Silver Parquet, build DuckDB views, and print EDA."""
     cfg = _load_or_exit(config)
 
@@ -119,12 +114,7 @@ def ingest(
 
 
 @app.command()
-def eda(
-    config: Annotated[
-        Path | None,
-        typer.Option("--config", "-c", help="Path to a YAML configuration file."),
-    ] = None,
-) -> None:
+def eda(config: ConfigOption = None) -> None:
     """Print EDA summary tables from existing DuckDB analytical views."""
     cfg = _load_or_exit(config)
     try:
@@ -136,12 +126,7 @@ def eda(
 
 
 @app.command("build-features")
-def build_features(
-    config: Annotated[
-        Path | None,
-        typer.Option("--config", "-c", help="Path to a YAML configuration file."),
-    ] = None,
-) -> None:
+def build_features(config: ConfigOption = None) -> None:
     """Build leak-free chronological match features and print train/val sanity checks."""
     cfg = _load_or_exit(config)
     try:
@@ -225,12 +210,7 @@ def build_features(
 
 
 @app.command("check-simulator")
-def check_simulator(
-    config: Annotated[
-        Path | None,
-        typer.Option("--config", "-c", help="Path to a YAML configuration file."),
-    ] = None,
-) -> None:
+def check_simulator(config: ConfigOption = None) -> None:
     """Benchmark BO3 simulator speed/accuracy and fit Train/Val Beta-Binomial kappa."""
     cfg = _load_or_exit(config)
     n_paths = cfg.simulation.n_paths
@@ -295,10 +275,7 @@ def check_simulator(
 
 @app.command()
 def backtest(
-    config: Annotated[
-        Path | None,
-        typer.Option("--config", "-c", help="Path to a YAML configuration file."),
-    ] = None,
+    config: ConfigOption = None,
     n_paths: Annotated[
         int,
         typer.Option("--n-paths", help="Monte Carlo paths per match during batch evaluation."),
@@ -376,12 +353,7 @@ def _load_or_build_live_context(cfg: AppConfig) -> LiveFeatureContext:
 
 
 @app.command("build-live-context")
-def build_live_context(
-    config: Annotated[
-        Path | None,
-        typer.Option("--config", "-c", help="Path to a YAML configuration file."),
-    ] = None,
-) -> None:
+def build_live_context(config: ConfigOption = None) -> None:
     """Build and save end-of-history live player/court trackers for upcoming pricing."""
     cfg = _load_or_exit(config)
     try:
@@ -418,10 +390,7 @@ def price(
         str, typer.Option("--margin-method", help="Margin method: power or proportional.")
     ] = "power",
     n_paths: Annotated[int, typer.Option("--n-paths", help="Monte Carlo paths.")] = 10_000,
-    config: Annotated[
-        Path | None,
-        typer.Option("--config", "-c", help="Path to a YAML configuration file."),
-    ] = None,
+    config: ConfigOption = None,
 ) -> None:
     """Price Aces and Double Faults for an upcoming ATP/WTA BO3 match."""
     cfg = _load_or_exit(config)
@@ -432,10 +401,14 @@ def price(
         raise typer.Exit(code=1)
 
     model_path = cfg.paths.artifacts_dir / MODEL_ARTIFACT_NAME
+    ml_odds = (ml_a, ml_b) if (ml_a is not None and ml_b is not None) else None
+    method = "proportional" if margin_method == "proportional" else "power"
     try:
         model = StructuralPricerModel.load(model_path)
         live_ctx = _load_or_build_live_context(cfg)
-        feat_row, meta_a, meta_b = live_ctx.build_upcoming_match_row(
+        _, priced = price_upcoming_match(
+            model=model,
+            live_ctx=live_ctx,
             tour=tour,
             player_a=player_a,
             player_b=player_b,
@@ -443,31 +416,17 @@ def price(
             tourney_name=tourney,
             indoor=indoor,
             round_name=round_name,
+            ml_odds=ml_odds,
+            ladder_steps=cfg.pricing.ladder_steps,
+            margin=margin,
+            margin_method=method,
+            n_paths=n_paths,
+            seed=cfg.simulation.random_seed,
         )
     except (FileNotFoundError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
-    ml_odds = (ml_a, ml_b) if (ml_a is not None and ml_b is not None) else None
-    method = "proportional" if margin_method == "proportional" else "power"
-    dist = model.predict_match_distribution(
-        feat_row,
-        n_paths=n_paths,
-        seed=cfg.simulation.random_seed,
-        ml_odds=ml_odds,
-        margin_method=method,
-    )
-    priced = price_match_distribution(
-        dist=dist,
-        player_a=meta_a.name,
-        player_b=meta_b.name,
-        surface=surface,
-        tourney_name=tourney,
-        indoor=indoor,
-        ladder_steps=cfg.pricing.ladder_steps,
-        margin=margin,
-        margin_method=method,
-    )
     typer.echo(format_pricing_report(priced))
 
 
@@ -478,10 +437,7 @@ def benchmark_compare(
         str, typer.Option("--devig-method", help="Devigging method: power or proportional.")
     ] = "power",
     n_paths: Annotated[int, typer.Option("--n-paths", help="Monte Carlo paths.")] = 5000,
-    config: Annotated[
-        Path | None,
-        typer.Option("--config", "-c", help="Path to a YAML configuration file."),
-    ] = None,
+    config: ConfigOption = None,
 ) -> None:
     """Compare model fair probabilities and main lines against an external benchmark CSV."""
     cfg = _load_or_exit(config)

@@ -180,6 +180,9 @@ class _PlayerHistory:
         ] = deque(maxlen=recent_window)
 
 
+_EMPTY_HISTORY = _PlayerHistory(recent_window=0)
+
+
 class PlayerRateTracker:
     """Tracks multi-horizon serve/return rates and Empirical Bayes shrunk priors."""
 
@@ -191,7 +194,9 @@ class PlayerRateTracker:
         prior_strength_svpt: float = 300.0,
         short_prior_strength_svpt: float = 120.0,
         recent_matches_window: int = 8,
+        recent_matches_decay: float = 0.90,
         recent_prior_strength_svpt: float = 100.0,
+        baseline_half_life_days: float = 365.0,
     ) -> None:
         self.short_half_life_days = short_half_life_days
         self.med_half_life_days = med_half_life_days
@@ -199,40 +204,66 @@ class PlayerRateTracker:
         self.prior_strength_svpt = prior_strength_svpt
         self.short_prior_strength_svpt = short_prior_strength_svpt
         self.recent_matches_window = recent_matches_window
+        self.recent_matches_decay = recent_matches_decay
         self.recent_prior_strength_svpt = recent_prior_strength_svpt
+        self.baseline_half_life_days = baseline_half_life_days
 
         self._players: dict[tuple[str, str], _PlayerHistory] = {}
-        # Online (tour, surface) running sums [num, den] for zero-leakage priors
-        self._tour_surf_totals: dict[tuple[str, str], dict[str, list[float]]] = {}
+        # Decayed online (tour, surface) accumulators for zero-leakage priors
+        self._tour_surf_totals: dict[tuple[str, str], dict[str, _DecayedAccumulator]] = {}
 
-    def _init_baseline_bucket(self, tour: str, surface: str) -> dict[str, list[float]]:
+    @staticmethod
+    def _init_baseline_bucket() -> dict[str, _DecayedAccumulator]:
+        return {
+            "ace_rate": _DecayedAccumulator(),
+            "df_rate": _DecayedAccumulator(),
+            "first_in_rate": _DecayedAccumulator(),
+            "first_won_rate": _DecayedAccumulator(),
+            "second_won_rate": _DecayedAccumulator(),
+            "df_per_2nd_serve": _DecayedAccumulator(),
+            "spw_rate": _DecayedAccumulator(),
+            "ret_ace_against_rate": _DecayedAccumulator(),
+            "ret_df_against_rate": _DecayedAccumulator(),
+            "ret_spw_against_rate": _DecayedAccumulator(),
+            "ret_2nd_won_rate": _DecayedAccumulator(),
+        }
+
+    def get_tour_surface_baseline(
+        self, tour: str, surface: str, match_ordinal: int | None = None
+    ) -> dict[str, float]:
+        """Return strictly online, time-decayed (tour, surface) empirical baseline rates."""
         seed = _COLD_START_PRIORS.get(
             (tour, surface), _DEFAULT_TOUR_PRIOR.get(tour, _DEFAULT_TOUR_PRIOR["ATP"])
         )
         w = self.prior_strength_svpt
         first_in_w = w * seed["first_in_rate"]
         second_svpt_w = w * (1.0 - seed["first_in_rate"])
-        return {
-            "ace_rate": [w * seed["ace_rate"], w],
-            "df_rate": [w * seed["df_rate"], w],
-            "first_in_rate": [first_in_w, w],
-            "first_won_rate": [first_in_w * seed["first_won_rate"], first_in_w],
-            "second_won_rate": [second_svpt_w * seed["second_won_rate"], second_svpt_w],
-            "df_per_2nd_serve": [second_svpt_w * seed["df_per_2nd_serve"], second_svpt_w],
-            "spw_rate": [w * seed["spw_rate"], w],
-            "ret_ace_against_rate": [w * seed["ace_rate"], w],
-            "ret_df_against_rate": [w * seed["df_rate"], w],
-            "ret_spw_against_rate": [w * seed["spw_rate"], w],
-            "ret_2nd_won_rate": [second_svpt_w * (1.0 - seed["second_won_rate"]), second_svpt_w],
+        priors: dict[str, tuple[float, float]] = {
+            "ace_rate": (seed["ace_rate"], w),
+            "df_rate": (seed["df_rate"], w),
+            "first_in_rate": (seed["first_in_rate"], w),
+            "first_won_rate": (seed["first_won_rate"], first_in_w),
+            "second_won_rate": (seed["second_won_rate"], second_svpt_w),
+            "df_per_2nd_serve": (seed["df_per_2nd_serve"], second_svpt_w),
+            "spw_rate": (seed["spw_rate"], w),
+            "ret_ace_against_rate": (seed["ace_rate"], w),
+            "ret_df_against_rate": (seed["df_rate"], w),
+            "ret_spw_against_rate": (seed["spw_rate"], w),
+            "ret_2nd_won_rate": (1.0 - seed["second_won_rate"], second_svpt_w),
         }
 
-    def get_tour_surface_baseline(self, tour: str, surface: str) -> dict[str, float]:
-        """Return strictly online (tour, surface) empirical baseline rates."""
         bucket = self._tour_surf_totals.get((tour, surface))
         if bucket is None:
-            bucket = self._init_baseline_bucket(tour, surface)
-            self._tour_surf_totals[(tour, surface)] = bucket
-        return {k: num / den for k, (num, den) in bucket.items()}
+            return {k: prior_rate for k, (prior_rate, _) in priors.items()}
+
+        hl = self.baseline_half_life_days
+        out: dict[str, float] = {}
+        for k, (prior_rate, prior_w) in priors.items():
+            acc = bucket[k]
+            eff_ord = match_ordinal if match_ordinal is not None else max(acc.last_ord, 0)
+            d_num, d_den = acc.decayed_totals(eff_ord, hl)
+            out[k] = (d_num + prior_w * prior_rate) / (d_den + prior_w)
+        return out
 
     @staticmethod
     def _shrink(
@@ -264,64 +295,8 @@ class PlayerRateTracker:
         match_ordinal: int,
     ) -> dict[str, float]:
         """Extract all multi-horizon, surface-shrunk, and momentum serve/return features."""
-        base = self.get_tour_surface_baseline(tour, surface)
-        hist = self._players.get((tour, player_id))
-
-        if hist is None:
-            return {
-                "ace_rate_short": base["ace_rate"],
-                "ace_rate_med": base["ace_rate"],
-                "ace_rate_long": base["ace_rate"],
-                "ace_rate_surf": base["ace_rate"],
-                "df_rate_short": base["df_rate"],
-                "df_rate_med": base["df_rate"],
-                "df_rate_long": base["df_rate"],
-                "df_rate_surf": base["df_rate"],
-                "df_per_2nd_serve_short": base["df_per_2nd_serve"],
-                "df_per_2nd_serve_med": base["df_per_2nd_serve"],
-                "first_in_rate_short": base["first_in_rate"],
-                "first_in_rate_med": base["first_in_rate"],
-                "first_in_rate_surf": base["first_in_rate"],
-                "first_won_rate_med": base["first_won_rate"],
-                "first_won_rate_surf": base["first_won_rate"],
-                "second_won_rate_med": base["second_won_rate"],
-                "second_won_rate_surf": base["second_won_rate"],
-                "spw_rate_short": base["spw_rate"],
-                "spw_rate_med": base["spw_rate"],
-                "spw_rate_long": base["spw_rate"],
-                "spw_rate_surf": base["spw_rate"],
-                "ret_ace_against_short": base["ret_ace_against_rate"],
-                "ret_ace_against_med": base["ret_ace_against_rate"],
-                "ret_ace_against_long": base["ret_ace_against_rate"],
-                "ret_ace_against_surf": base["ret_ace_against_rate"],
-                "ret_df_against_short": base["ret_df_against_rate"],
-                "ret_df_against_med": base["ret_df_against_rate"],
-                "ret_df_against_surf": base["ret_df_against_rate"],
-                "ret_spw_against_short": base["ret_spw_against_rate"],
-                "ret_spw_against_med": base["ret_spw_against_rate"],
-                "ret_spw_against_long": base["ret_spw_against_rate"],
-                "ret_spw_against_surf": base["ret_spw_against_rate"],
-                "ret_2nd_won_med": base["ret_2nd_won_rate"],
-                "ace_rate_last_n": base["ace_rate"],
-                "df_rate_last_n": base["df_rate"],
-                "df_per_2nd_serve_last_n": base["df_per_2nd_serve"],
-                "first_in_rate_last_n": base["first_in_rate"],
-                "spw_rate_last_n": base["spw_rate"],
-                "ret_ace_against_last_n": base["ret_ace_against_rate"],
-                "ret_df_against_last_n": base["ret_df_against_rate"],
-                "ret_spw_against_last_n": base["ret_spw_against_rate"],
-                "ace_recent_momentum": 0.0,
-                "df_recent_momentum": 0.0,
-                "spw_recent_momentum": 0.0,
-                "first_in_recent_momentum": 0.0,
-                "ace_last_n_momentum": 0.0,
-                "df_last_n_momentum": 0.0,
-                "spw_last_n_momentum": 0.0,
-                "serve_svpt_eff_med": 0.0,
-                "ret_svpt_eff_med": 0.0,
-                "matches_last_14d": 0.0,
-                "svpt_last_7d": 0.0,
-            }
+        base = self.get_tour_surface_baseline(tour, surface, match_ordinal)
+        hist = self._players.get((tour, player_id)) or _EMPTY_HISTORY
 
         p_str = self.prior_strength_svpt
         p_short = self.short_prior_strength_svpt
@@ -403,17 +378,20 @@ class PlayerRateTracker:
         rec_opp_ace = 0.0
         rec_opp_df = 0.0
         rec_opp_spw_pts = 0.0
-        for row in hist.recent_matches:
-            rec_svpt += row[0]
-            rec_ace += row[1]
-            rec_df += row[2]
-            rec_first_in += row[3]
-            rec_second_svpt += row[4]
-            rec_spw_pts += row[5]
-            rec_opp_svpt += row[6]
-            rec_opp_ace += row[7]
-            rec_opp_df += row[8]
-            rec_opp_spw_pts += row[9]
+        w_rec = 1.0
+        decay_rec = self.recent_matches_decay
+        for row in reversed(hist.recent_matches):
+            rec_svpt += w_rec * row[0]
+            rec_ace += w_rec * row[1]
+            rec_df += w_rec * row[2]
+            rec_first_in += w_rec * row[3]
+            rec_second_svpt += w_rec * row[4]
+            rec_spw_pts += w_rec * row[5]
+            rec_opp_svpt += w_rec * row[6]
+            rec_opp_ace += w_rec * row[7]
+            rec_opp_df += w_rec * row[8]
+            rec_opp_spw_pts += w_rec * row[9]
+            w_rec *= decay_rec
 
         p_rec = self.recent_prior_strength_svpt
         p_rec_2nd = p_rec * 0.38
@@ -507,36 +485,22 @@ class PlayerRateTracker:
         opp_second_won: float,
     ) -> None:
         hist = self._get_player(tour, player_id)
-        for bank, hl in (
+        banks: list[tuple[_RateBank, float]] = [
             (hist.short, self.short_half_life_days),
             (hist.med, self.med_half_life_days),
             (hist.long, self.long_half_life_days),
-        ):
-            bank.update(
-                cur_ord=match_ordinal,
-                half_life_days=hl,
-                svpt=svpt,
-                ace=ace,
-                df=df,
-                first_in=first_in,
-                first_won=first_won,
-                second_won=second_won,
-                opp_svpt=opp_svpt,
-                opp_ace=opp_ace,
-                opp_df=opp_df,
-                opp_first_in=opp_first_in,
-                opp_first_won=opp_first_won,
-                opp_second_won=opp_second_won,
-            )
-
+        ]
         if surface and surface != "Unknown":
             s_bank = hist.surf_med.get(surface)
             if s_bank is None:
                 s_bank = _RateBank()
                 hist.surf_med[surface] = s_bank
-            s_bank.update(
+            banks.append((s_bank, self.med_half_life_days))
+
+        for bank, hl in banks:
+            bank.update(
                 cur_ord=match_ordinal,
-                half_life_days=self.med_half_life_days,
+                half_life_days=hl,
                 svpt=svpt,
                 ace=ace,
                 df=df,
@@ -575,32 +539,24 @@ class PlayerRateTracker:
 
         bucket = self._tour_surf_totals.get((tour, surface))
         if bucket is None:
-            bucket = self._init_baseline_bucket(tour, surface)
+            bucket = self._init_baseline_bucket()
             self._tour_surf_totals[(tour, surface)] = bucket
 
-        bucket["ace_rate"][0] += ace
-        bucket["ace_rate"][1] += svpt
-        bucket["df_rate"][0] += df
-        bucket["df_rate"][1] += svpt
-        bucket["first_in_rate"][0] += first_in
-        bucket["first_in_rate"][1] += svpt
-        bucket["first_won_rate"][0] += first_won
-        bucket["first_won_rate"][1] += first_in
-        bucket["second_won_rate"][0] += second_won
-        bucket["second_won_rate"][1] += second_svpt
-        bucket["df_per_2nd_serve"][0] += df
-        bucket["df_per_2nd_serve"][1] += second_svpt
-        bucket["spw_rate"][0] += spw_pts
-        bucket["spw_rate"][1] += svpt
-
-        bucket["ret_ace_against_rate"][0] += opp_ace
-        bucket["ret_ace_against_rate"][1] += opp_svpt
-        bucket["ret_df_against_rate"][0] += opp_df
-        bucket["ret_df_against_rate"][1] += opp_svpt
-        bucket["ret_spw_against_rate"][0] += opp_spw_pts
-        bucket["ret_spw_against_rate"][1] += opp_svpt
-        bucket["ret_2nd_won_rate"][0] += max(0.0, opp_second_svpt - opp_second_won)
-        bucket["ret_2nd_won_rate"][1] += opp_second_svpt
+        hl_base = self.baseline_half_life_days
+        for key, add_num, add_den in (
+            ("ace_rate", ace, svpt),
+            ("df_rate", df, svpt),
+            ("first_in_rate", first_in, svpt),
+            ("first_won_rate", first_won, first_in),
+            ("second_won_rate", second_won, second_svpt),
+            ("df_per_2nd_serve", df, second_svpt),
+            ("spw_rate", spw_pts, svpt),
+            ("ret_ace_against_rate", opp_ace, opp_svpt),
+            ("ret_df_against_rate", opp_df, opp_svpt),
+            ("ret_spw_against_rate", opp_spw_pts, opp_svpt),
+            ("ret_2nd_won_rate", max(0.0, opp_second_svpt - opp_second_won), opp_second_svpt),
+        ):
+            bucket[key].update(match_ordinal, hl_base, add_num, add_den)
 
     def update_match(
         self,
