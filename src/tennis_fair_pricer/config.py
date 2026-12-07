@@ -68,6 +68,7 @@ class FeaturesConfig(BaseModel):
     ewma_short_half_life_days: float = Field(default=28.0, gt=0.0)
     ewma_long_half_life_days: float = Field(default=540.0, gt=0.0)
     eb_prior_strength_svpt: float = Field(gt=0.0)
+    eb_subsurface_prior_strength_svpt: float = Field(default=1500.0, gt=0.0)
     eb_short_prior_strength_svpt: float = Field(default=120.0, gt=0.0)
     recent_matches_window: int = Field(default=8, ge=1, le=50)
     recent_matches_decay: float = Field(default=0.90, gt=0.0, le=1.0)

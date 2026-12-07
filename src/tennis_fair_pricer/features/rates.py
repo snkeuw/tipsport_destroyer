@@ -17,6 +17,24 @@ _COLD_START_PRIORS: dict[tuple[str, str], dict[str, float]] = {
         "df_per_2nd_serve": 0.097,
         "spw_rate": 0.650,
     },
+    ("ATP", "Hard_I"): {
+        "ace_rate": 0.091,
+        "df_rate": 0.034,
+        "first_in_rate": 0.625,
+        "first_won_rate": 0.738,
+        "second_won_rate": 0.525,
+        "df_per_2nd_serve": 0.091,
+        "spw_rate": 0.648,
+    },
+    ("ATP", "Hard_O"): {
+        "ace_rate": 0.087,
+        "df_rate": 0.039,
+        "first_in_rate": 0.618,
+        "first_won_rate": 0.728,
+        "second_won_rate": 0.517,
+        "df_per_2nd_serve": 0.102,
+        "spw_rate": 0.641,
+    },
     ("ATP", "Clay"): {
         "ace_rate": 0.054,
         "df_rate": 0.034,
@@ -68,6 +86,18 @@ _DEFAULT_TOUR_PRIOR: dict[str, dict[str, float]] = {
     "ATP": _COLD_START_PRIORS[("ATP", "Hard")],
     "WTA": _COLD_START_PRIORS[("WTA", "Hard")],
 }
+
+
+def resolve_surface_hierarchy(
+    tour: str, surface: str, indoor: str = "Unknown"
+) -> tuple[str, str]:
+    """Resolve ``(parent_surface, env_surface)`` with Hard I/O split for ATP only."""
+    if tour.upper() == "ATP" and surface == "Hard":
+        if indoor == "I":
+            return "Hard", "Hard_I"
+        if indoor == "O":
+            return "Hard", "Hard_O"
+    return surface, surface
 
 
 class _DecayedAccumulator:
@@ -192,6 +222,7 @@ class PlayerRateTracker:
         med_half_life_days: float = 180.0,
         long_half_life_days: float = 540.0,
         prior_strength_svpt: float = 300.0,
+        subsurface_prior_strength_svpt: float = 1500.0,
         short_prior_strength_svpt: float = 120.0,
         recent_matches_window: int = 8,
         recent_matches_decay: float = 0.90,
@@ -202,6 +233,7 @@ class PlayerRateTracker:
         self.med_half_life_days = med_half_life_days
         self.long_half_life_days = long_half_life_days
         self.prior_strength_svpt = prior_strength_svpt
+        self.subsurface_prior_strength_svpt = subsurface_prior_strength_svpt
         self.short_prior_strength_svpt = short_prior_strength_svpt
         self.recent_matches_window = recent_matches_window
         self.recent_matches_decay = recent_matches_decay
@@ -229,11 +261,17 @@ class PlayerRateTracker:
         }
 
     def get_tour_surface_baseline(
-        self, tour: str, surface: str, match_ordinal: int | None = None
+        self,
+        tour: str,
+        surface: str,
+        match_ordinal: int | None = None,
+        indoor: str = "Unknown",
     ) -> dict[str, float]:
         """Return strictly online, time-decayed (tour, surface) empirical baseline rates."""
+        _, env_surf = resolve_surface_hierarchy(tour, surface, indoor)
         seed = _COLD_START_PRIORS.get(
-            (tour, surface), _DEFAULT_TOUR_PRIOR.get(tour, _DEFAULT_TOUR_PRIOR["ATP"])
+            (tour, env_surf),
+            _DEFAULT_TOUR_PRIOR.get(tour, _DEFAULT_TOUR_PRIOR["ATP"]),
         )
         w = self.prior_strength_svpt
         first_in_w = w * seed["first_in_rate"]
@@ -252,7 +290,7 @@ class PlayerRateTracker:
             "ret_2nd_won_rate": (1.0 - seed["second_won_rate"], second_svpt_w),
         }
 
-        bucket = self._tour_surf_totals.get((tour, surface))
+        bucket = self._tour_surf_totals.get((tour, env_surf))
         if bucket is None:
             return {k: prior_rate for k, (prior_rate, _) in priors.items()}
 
@@ -293,17 +331,25 @@ class PlayerRateTracker:
         player_id: str,
         surface: str,
         match_ordinal: int,
+        indoor: str = "Unknown",
     ) -> dict[str, float]:
         """Extract all multi-horizon, surface-shrunk, and momentum serve/return features."""
-        base = self.get_tour_surface_baseline(tour, surface, match_ordinal)
+        parent_surf, sub_surf = resolve_surface_hierarchy(tour, surface, indoor)
+        base_parent = self.get_tour_surface_baseline(tour, parent_surf, match_ordinal)
+        base = (
+            base_parent
+            if sub_surf == parent_surf
+            else self.get_tour_surface_baseline(tour, sub_surf, match_ordinal)
+        )
         hist = self._players.get((tour, player_id)) or _EMPTY_HISTORY
 
         p_str = self.prior_strength_svpt
+        p_sub = self.subsurface_prior_strength_svpt
         p_short = self.short_prior_strength_svpt
         hl_s = self.short_half_life_days
         hl_m = self.med_half_life_days
         hl_l = self.long_half_life_days
-        surf_bank = hist.surf_med.get(surface)
+        surf_bank = hist.surf_med.get(parent_surf)
 
         def s_long(acc: _DecayedAccumulator, prior: float) -> float:
             return self._shrink(acc, match_ordinal, hl_l, prior, p_str)[0]
@@ -356,6 +402,59 @@ class PlayerRateTracker:
         ret_ace_surf = s_surf(surf_bank.ret_ace if surf_bank else None, ret_ace_med)
         ret_df_surf = s_surf(surf_bank.ret_df if surf_bank else None, ret_df_med)
         ret_spw_surf = s_surf(surf_bank.ret_spw if surf_bank else None, ret_spw_med)
+
+        # Level 2a-sub: Hierarchical Hard -> Hard_I / Hard_O refinement (ATP only)
+        if sub_surf != parent_surf:
+            sub_bank = hist.surf_med.get(sub_surf)
+
+            def _shifted_prior(parent_val: float, base_key: str) -> float:
+                return min(0.99, max(0.002, parent_val + (base[base_key] - base_parent[base_key])))
+
+            ace_surf = s_surf(
+                sub_bank.ace if sub_bank else None,
+                _shifted_prior(ace_surf, "ace_rate"),
+                p_sub,
+            )
+            df_surf = s_surf(
+                sub_bank.df if sub_bank else None,
+                _shifted_prior(df_surf, "df_rate"),
+                p_sub,
+            )
+            first_in_surf = s_surf(
+                sub_bank.first_in if sub_bank else None,
+                _shifted_prior(first_in_surf, "first_in_rate"),
+                p_sub,
+            )
+            first_won_surf = s_surf(
+                sub_bank.first_won if sub_bank else None,
+                _shifted_prior(first_won_surf, "first_won_rate"),
+                p_sub * 0.62,
+            )
+            second_won_surf = s_surf(
+                sub_bank.second_won if sub_bank else None,
+                _shifted_prior(second_won_surf, "second_won_rate"),
+                p_sub * 0.38,
+            )
+            spw_surf = s_surf(
+                sub_bank.spw if sub_bank else None,
+                _shifted_prior(spw_surf, "spw_rate"),
+                p_sub,
+            )
+            ret_ace_surf = s_surf(
+                sub_bank.ret_ace if sub_bank else None,
+                _shifted_prior(ret_ace_surf, "ret_ace_against_rate"),
+                p_sub,
+            )
+            ret_df_surf = s_surf(
+                sub_bank.ret_df if sub_bank else None,
+                _shifted_prior(ret_df_surf, "ret_df_against_rate"),
+                p_sub,
+            )
+            ret_spw_surf = s_surf(
+                sub_bank.ret_spw if sub_bank else None,
+                _shifted_prior(ret_spw_surf, "ret_spw_against_rate"),
+                p_sub,
+            )
 
         # Level 2b: Shrink short-term (28d) rates toward the player's own shrunk medium rate
         ace_short = s_short(hist.short.ace, ace_med)
@@ -483,18 +582,26 @@ class PlayerRateTracker:
         opp_first_in: float,
         opp_first_won: float,
         opp_second_won: float,
+        indoor: str = "Unknown",
     ) -> None:
+        parent_surf, sub_surf = resolve_surface_hierarchy(tour, surface, indoor)
         hist = self._get_player(tour, player_id)
         banks: list[tuple[_RateBank, float]] = [
             (hist.short, self.short_half_life_days),
             (hist.med, self.med_half_life_days),
             (hist.long, self.long_half_life_days),
         ]
-        if surface and surface != "Unknown":
-            s_bank = hist.surf_med.get(surface)
+        surf_keys: list[str] = []
+        if parent_surf and parent_surf != "Unknown":
+            surf_keys.append(parent_surf)
+        if sub_surf and sub_surf != "Unknown" and sub_surf != parent_surf:
+            surf_keys.append(sub_surf)
+
+        for sk in surf_keys:
+            s_bank = hist.surf_med.get(sk)
             if s_bank is None:
                 s_bank = _RateBank()
-                hist.surf_med[surface] = s_bank
+                hist.surf_med[sk] = s_bank
             banks.append((s_bank, self.med_half_life_days))
 
         for bank, hl in banks:
@@ -537,26 +644,28 @@ class PlayerRateTracker:
                 )
             )
 
-        bucket = self._tour_surf_totals.get((tour, surface))
-        if bucket is None:
-            bucket = self._init_baseline_bucket()
-            self._tour_surf_totals[(tour, surface)] = bucket
-
         hl_base = self.baseline_half_life_days
-        for key, add_num, add_den in (
-            ("ace_rate", ace, svpt),
-            ("df_rate", df, svpt),
-            ("first_in_rate", first_in, svpt),
-            ("first_won_rate", first_won, first_in),
-            ("second_won_rate", second_won, second_svpt),
-            ("df_per_2nd_serve", df, second_svpt),
-            ("spw_rate", spw_pts, svpt),
-            ("ret_ace_against_rate", opp_ace, opp_svpt),
-            ("ret_df_against_rate", opp_df, opp_svpt),
-            ("ret_spw_against_rate", opp_spw_pts, opp_svpt),
-            ("ret_2nd_won_rate", max(0.0, opp_second_svpt - opp_second_won), opp_second_svpt),
-        ):
-            bucket[key].update(match_ordinal, hl_base, add_num, add_den)
+        base_targets = [parent_surf] if sub_surf == parent_surf else [parent_surf, sub_surf]
+        for b_surf in base_targets:
+            bucket = self._tour_surf_totals.get((tour, b_surf))
+            if bucket is None:
+                bucket = self._init_baseline_bucket()
+                self._tour_surf_totals[(tour, b_surf)] = bucket
+
+            for key, add_num, add_den in (
+                ("ace_rate", ace, svpt),
+                ("df_rate", df, svpt),
+                ("first_in_rate", first_in, svpt),
+                ("first_won_rate", first_won, first_in),
+                ("second_won_rate", second_won, second_svpt),
+                ("df_per_2nd_serve", df, second_svpt),
+                ("spw_rate", spw_pts, svpt),
+                ("ret_ace_against_rate", opp_ace, opp_svpt),
+                ("ret_df_against_rate", opp_df, opp_svpt),
+                ("ret_spw_against_rate", opp_spw_pts, opp_svpt),
+                ("ret_2nd_won_rate", max(0.0, opp_second_svpt - opp_second_won), opp_second_svpt),
+            ):
+                bucket[key].update(match_ordinal, hl_base, add_num, add_den)
 
     def update_match(
         self,
@@ -577,6 +686,7 @@ class PlayerRateTracker:
         l_1st_in: float,
         l_1st_won: float,
         l_2nd_won: float,
+        indoor: str = "Unknown",
     ) -> None:
         """Update both players' serve/return histories and online baseline after a match."""
         self._update_single_side(
@@ -596,6 +706,7 @@ class PlayerRateTracker:
             opp_first_in=l_1st_in,
             opp_first_won=l_1st_won,
             opp_second_won=l_2nd_won,
+            indoor=indoor,
         )
         self._update_single_side(
             tour=tour,
@@ -614,4 +725,5 @@ class PlayerRateTracker:
             opp_first_in=w_1st_in,
             opp_first_won=w_1st_won,
             opp_second_won=w_2nd_won,
+            indoor=indoor,
         )

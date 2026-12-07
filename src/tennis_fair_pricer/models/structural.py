@@ -209,6 +209,7 @@ class StructuralPricerModel:
         min_serve_prob: float = 0.35,
         max_serve_prob: float = 0.85,
         recency_half_life_years: float | None = None,
+        feature_cols: tuple[str, ...] | None = None,
     ) -> "StructuralPricerModel":
         """Train per-tour rate models and estimate Beta-Binomial ``kappa`` on validation."""
         bundles: dict[str, TourRateModelBundle] = {}
@@ -226,6 +227,7 @@ class StructuralPricerModel:
                 val_df=val_tour if not val_tour.empty else None,
                 model_type=model_type,
                 recency_half_life_years=recency_half_life_years,
+                feature_cols=feature_cols,
             )
             bundles[tour] = bundle
 

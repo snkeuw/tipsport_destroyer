@@ -1,0 +1,32 @@
+# Version control & CI metadata
+.git/
+.github/
+
+# Virtual environments & local caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+
+# Local datasets and model artifacts (mounted at runtime via volumes)
+data/
+
+# Tests, documentation, and local notes
+tests/
+docs/
+NOTATKI_EDUKACYJNE.txt
+
+# IDE, OS, and environment files
+.vscode/
+.idea/
+.env
+*.log
+.DS_Store
+Thumbs.db

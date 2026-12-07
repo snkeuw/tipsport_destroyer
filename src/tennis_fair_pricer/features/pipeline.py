@@ -131,6 +131,7 @@ def _init_trackers(
             med_half_life_days=cfg.ewma_half_life_days,
             long_half_life_days=cfg.ewma_long_half_life_days,
             prior_strength_svpt=cfg.eb_prior_strength_svpt,
+            subsurface_prior_strength_svpt=cfg.eb_subsurface_prior_strength_svpt,
             short_prior_strength_svpt=cfg.eb_short_prior_strength_svpt,
             recent_matches_window=cfg.recent_matches_window,
             recent_matches_decay=cfg.recent_matches_decay,
@@ -156,15 +157,22 @@ def _update_trackers_from_record(
     """Update online Elo, player rate, and court speed states from one match record."""
     tour = str(rec.tour)
     surface = str(rec.surface)
+    indoor = str(rec.indoor)
     match_ordinal = rec.tourney_date.toordinal()
     w_id = str(rec.winner_id)
     l_id = str(rec.loser_id)
 
     if bool(rec.use_for_rate_history):
         if expected_match_ace is None:
-            w_rates = rate_tracker.get_pre_match(tour, w_id, surface, match_ordinal)
-            l_rates = rate_tracker.get_pre_match(tour, l_id, surface, match_ordinal)
-            base = rate_tracker.get_tour_surface_baseline(tour, surface, match_ordinal)
+            w_rates = rate_tracker.get_pre_match(
+                tour, w_id, surface, match_ordinal, indoor=indoor
+            )
+            l_rates = rate_tracker.get_pre_match(
+                tour, l_id, surface, match_ordinal, indoor=indoor
+            )
+            base = rate_tracker.get_tour_surface_baseline(
+                tour, surface, match_ordinal, indoor=indoor
+            )
             expected_match_ace = 0.5 * (
                 _matchup_interaction(w_rates, l_rates, base)["expected_ace_rate_prior"]
                 + _matchup_interaction(l_rates, w_rates, base)["expected_ace_rate_prior"]
@@ -188,13 +196,14 @@ def _update_trackers_from_record(
             l_1st_in=float(rec.l_1stIn),
             l_1st_won=float(rec.l_1stWon),
             l_2nd_won=float(rec.l_2ndWon),
+            indoor=indoor,
         )
         court_tracker.update(
             tour=tour,
             tourney_id=str(rec.tourney_id),
             tourney_name=str(rec.tourney_name),
             surface=surface,
-            indoor=str(rec.indoor),
+            indoor=indoor,
             season_year=int(rec.season_year),
             match_ace_rate=0.5 * (float(rec.w_ace_rate) + float(rec.l_ace_rate)),
             match_df_rate=0.5 * (float(rec.w_df_rate) + float(rec.l_df_rate)),
@@ -252,6 +261,9 @@ def _assemble_match_feature_row(
         "surface": surface,
         "indoor": indoor,
         "is_indoor": 1 if indoor == "I" else 0,
+        "is_hard_indoor": (
+            1 if (tour.upper() == "ATP" and surface == "Hard" and indoor == "I") else 0
+        ),
         "tourney_tier": tourney_tier,
         "round": round_name,
         "round_order": round_order,
@@ -332,9 +344,9 @@ def build_feature_table(
         # 1. Extract strictly pre-match state before any update
         w_elo = elo_tracker.get_pre_match(tour, w_id, surface, match_ordinal)
         l_elo = elo_tracker.get_pre_match(tour, l_id, surface, match_ordinal)
-        w_rates = rate_tracker.get_pre_match(tour, w_id, surface, match_ordinal)
-        l_rates = rate_tracker.get_pre_match(tour, l_id, surface, match_ordinal)
-        base = rate_tracker.get_tour_surface_baseline(tour, surface, match_ordinal)
+        w_rates = rate_tracker.get_pre_match(tour, w_id, surface, match_ordinal, indoor=indoor)
+        l_rates = rate_tracker.get_pre_match(tour, l_id, surface, match_ordinal, indoor=indoor)
+        base = rate_tracker.get_tour_surface_baseline(tour, surface, match_ordinal, indoor=indoor)
         court = court_tracker.get_pre_match(
             tour=tour,
             tourney_id=tourney_id,

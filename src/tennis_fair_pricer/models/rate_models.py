@@ -76,15 +76,12 @@ RATE_FEATURE_COLS: tuple[str, ...] = (
     "srv_df_last_n_matchup_logodds",
     "srv_spw_matchup_logodds",
     "srv_spw_last_n_matchup_logodds",
-    # Player physical, ranking, Elo, hand & fatigue features
+    # Player physical, ranking, Elo & fatigue features
     "srv_ht",
     "ret_ht",
     "srv_ht_diff",
     "srv_age",
     "ret_age",
-    "srv_is_lefty",
-    "ret_is_lefty",
-    "same_hand",
     "srv_log_rank",
     "ret_log_rank",
     "srv_log_rank_diff",
@@ -116,17 +113,9 @@ RATE_FEATURE_COLS: tuple[str, ...] = (
     "same_tourney_df_rate",
     "same_tourney_spw_rate",
     "same_tourney_ace_residual",
-    "is_indoor",
+    "is_hard_indoor",
     "round_order",
     "draw_size",
-    "surf_hard",
-    "surf_clay",
-    "surf_grass",
-    "tier_grand_slam",
-    "tier_masters_1000",
-    "tier_tier_500",
-    "tier_tier_250",
-    "tier_team_cup",
 )
 
 _SHARED_CONTEXT_COLS: tuple[str, ...] = (
@@ -174,6 +163,15 @@ def _extract_perspective(match_df: pd.DataFrame, server: Literal["a", "b"]) -> p
 
     for col in _SHARED_CONTEXT_COLS:
         data[col] = match_df[col].to_numpy(dtype=np.float64)
+
+    if "is_hard_indoor" in match_df.columns:
+        data["is_hard_indoor"] = match_df["is_hard_indoor"].to_numpy(dtype=np.float64)
+    else:
+        data["is_hard_indoor"] = (
+            (match_df["tour"].astype(str).str.upper() == "ATP")
+            & (match_df["surface"].astype(str) == "Hard")
+            & (match_df["is_indoor"].to_numpy(dtype=np.float64) == 1.0)
+        ).astype(np.float64)
 
     surf = match_df["surface"].astype(str)
     data["surf_hard"] = (surf == "Hard").to_numpy(dtype=np.float64)
@@ -292,6 +290,7 @@ class TourRateModelBundle:
     spw_model: lgb.LGBMRegressor | Pipeline
     ace_model: lgb.LGBMRegressor | Pipeline
     df_model: lgb.LGBMRegressor | Pipeline
+    feature_cols: tuple[str, ...] = RATE_FEATURE_COLS
 
     @classmethod
     def fit(
@@ -301,14 +300,16 @@ class TourRateModelBundle:
         val_df: pd.DataFrame | None = None,
         model_type: Literal["lightgbm", "ridge"] = "lightgbm",
         recency_half_life_years: float | None = None,
+        feature_cols: tuple[str, ...] | None = None,
     ) -> "TourRateModelBundle":
         """Fit ``spw``, ``ace``, and ``df`` rate models weighted by service points and recency."""
         tr_sub = train_df[train_df["tour"] == tour]
         if tr_sub.empty:
             raise ValueError(f"No training rows found for tour={tour}")
 
+        cols = tuple(feature_cols) if feature_cols is not None else RATE_FEATURE_COLS
         tr_stacked = stack_server_returner(tr_sub)
-        x_tr = tr_stacked[list(RATE_FEATURE_COLS)]
+        x_tr = tr_stacked[list(cols)]
         w_tr = _compute_sample_weights(tr_stacked, recency_half_life_years=recency_half_life_years)
 
         val_stacked: pd.DataFrame | None = None
@@ -328,7 +329,7 @@ class TourRateModelBundle:
 
             if model_type == "lightgbm":
                 if val_stacked is not None:
-                    x_val = val_stacked[list(RATE_FEATURE_COLS)]
+                    x_val = val_stacked[list(cols)]
                     y_val = np.clip(val_stacked[target_col].to_numpy(dtype=np.float64), 0.0, 1.0)
                     w_val = np.maximum(val_stacked["target_svpt"].to_numpy(dtype=np.float64), 1.0)
                     model.fit(
@@ -352,6 +353,7 @@ class TourRateModelBundle:
             spw_model=fitted["spw"],
             ace_model=fitted["ace"],
             df_model=fitted["df"],
+            feature_cols=cols,
         )
 
     def predict_match_rates(
@@ -368,7 +370,7 @@ class TourRateModelBundle:
 
         n = len(match_df)
         stacked = stack_server_returner(match_df)
-        x = stacked[list(RATE_FEATURE_COLS)]
+        x = stacked[list(self.feature_cols)]
 
         spw = np.clip(np.asarray(self.spw_model.predict(x), dtype=np.float64), min_spw, max_spw)
         ace = np.clip(np.asarray(self.ace_model.predict(x), dtype=np.float64), 0.002, 0.40)

@@ -596,3 +596,161 @@ def test_decayed_league_and_court_baselines_adapt_to_era_shift() -> None:
     # 2015 DF rate was 12.5%, 2018 was 1.25%; decayed 2019 baseline must lie near recent low-DF era
     assert league_base["df_rate"] < 0.030
     assert court_base["tourney_hist_df_rate"] < 0.030
+
+
+def test_atp_hard_subsurface_hierarchy_and_wta_three_surface() -> None:
+    """ATP Hard splits hierarchically into Hard_I / Hard_O while WTA remains 3-surface."""
+    tracker = PlayerRateTracker(
+        prior_strength_svpt=300.0,
+        subsurface_prior_strength_svpt=200.0,
+        baseline_half_life_days=365.0,
+    )
+    d0 = date(2024, 1, 1).toordinal()
+
+    # Build ATP league shift: Hard_I has higher aces & lower DF than Hard_O
+    for idx in range(20):
+        tracker.update_match(
+            tour="ATP",
+            surface="Hard",
+            indoor="I",
+            match_ordinal=d0 + idx,
+            w_id=f"IN_A{idx}",
+            l_id=f"IN_B{idx}",
+            w_svpt=100.0,
+            w_ace=15.0,
+            w_df=1.0,
+            w_1st_in=65.0,
+            w_1st_won=50.0,
+            w_2nd_won=20.0,
+            l_svpt=100.0,
+            l_ace=15.0,
+            l_df=1.0,
+            l_1st_in=65.0,
+            l_1st_won=50.0,
+            l_2nd_won=20.0,
+        )
+        tracker.update_match(
+            tour="ATP",
+            surface="Hard",
+            indoor="O",
+            match_ordinal=d0 + idx,
+            w_id=f"OUT_A{idx}",
+            l_id=f"OUT_B{idx}",
+            w_svpt=100.0,
+            w_ace=7.0,
+            w_df=6.0,
+            w_1st_in=60.0,
+            w_1st_won=42.0,
+            w_2nd_won=18.0,
+            l_svpt=100.0,
+            l_ace=7.0,
+            l_df=6.0,
+            l_1st_in=60.0,
+            l_1st_won=42.0,
+            l_2nd_won=18.0,
+        )
+
+    # P_HARD plays 8 high-ace Hard_O matches and 8 low-ace Clay matches (zero Hard_I so far)
+    for idx in range(8):
+        tracker.update_match(
+            tour="ATP",
+            surface="Hard",
+            indoor="O",
+            match_ordinal=d0 + 30 + idx,
+            w_id="P_HARD",
+            l_id=f"OPP_H{idx}",
+            w_svpt=80.0,
+            w_ace=16.0,
+            w_df=3.0,
+            w_1st_in=52.0,
+            w_1st_won=40.0,
+            w_2nd_won=15.0,
+            l_svpt=80.0,
+            l_ace=4.0,
+            l_df=3.0,
+            l_1st_in=48.0,
+            l_1st_won=30.0,
+            l_2nd_won=14.0,
+        )
+        tracker.update_match(
+            tour="ATP",
+            surface="Clay",
+            indoor="O",
+            match_ordinal=d0 + 40 + idx,
+            w_id="P_HARD",
+            l_id=f"OPP_C{idx}",
+            w_svpt=80.0,
+            w_ace=2.0,
+            w_df=3.0,
+            w_1st_in=50.0,
+            w_1st_won=32.0,
+            w_2nd_won=14.0,
+            l_svpt=80.0,
+            l_ace=2.0,
+            l_df=3.0,
+            l_1st_in=50.0,
+            l_1st_won=32.0,
+            l_2nd_won=14.0,
+        )
+
+    d_eval = d0 + 60
+    base_i = tracker.get_tour_surface_baseline("ATP", "Hard", d_eval, indoor="I")
+    base_o = tracker.get_tour_surface_baseline("ATP", "Hard", d_eval, indoor="O")
+    assert base_i["df_rate"] < base_o["df_rate"]
+    assert base_i["ace_rate"] > base_o["ace_rate"]
+
+    # Before playing any Hard_I match, P_HARD inherits parent Hard profile + indoor shift
+    pre_i = tracker.get_pre_match("ATP", "P_HARD", "Hard", d_eval, indoor="I")
+    pre_o = tracker.get_pre_match("ATP", "P_HARD", "Hard", d_eval, indoor="O")
+    assert pre_i["ace_rate_surf"] > pre_o["ace_rate_surf"]
+    assert pre_i["df_rate_surf"] < pre_o["df_rate_surf"]
+
+    # After P_HARD plays high-ace Hard_I matches, Hard_I ace_rate_surf rises further
+    for idx in range(5):
+        tracker.update_match(
+            tour="ATP",
+            surface="Hard",
+            indoor="I",
+            match_ordinal=d_eval + idx,
+            w_id="P_HARD",
+            l_id=f"OPP_I{idx}",
+            w_svpt=80.0,
+            w_ace=24.0,
+            w_df=0.0,
+            w_1st_in=56.0,
+            w_1st_won=46.0,
+            w_2nd_won=16.0,
+            l_svpt=80.0,
+            l_ace=5.0,
+            l_df=2.0,
+            l_1st_in=48.0,
+            l_1st_won=32.0,
+            l_2nd_won=14.0,
+        )
+    post_i = tracker.get_pre_match("ATP", "P_HARD", "Hard", d_eval + 10, indoor="I")
+    assert post_i["ace_rate_surf"] > pre_i["ace_rate_surf"]
+
+    # WTA remains strictly 3-surface regardless of indoor flag
+    tracker.update_match(
+        tour="WTA",
+        surface="Hard",
+        indoor="I",
+        match_ordinal=d0,
+        w_id="W1",
+        l_id="W2",
+        w_svpt=70.0,
+        w_ace=8.0,
+        w_df=2.0,
+        w_1st_in=45.0,
+        w_1st_won=32.0,
+        w_2nd_won=12.0,
+        l_svpt=70.0,
+        l_ace=2.0,
+        l_df=5.0,
+        l_1st_in=42.0,
+        l_1st_won=26.0,
+        l_2nd_won=10.0,
+    )
+    w_i = tracker.get_pre_match("WTA", "W1", "Hard", d0 + 1, indoor="I")
+    w_o = tracker.get_pre_match("WTA", "W1", "Hard", d0 + 1, indoor="O")
+    assert w_i == w_o

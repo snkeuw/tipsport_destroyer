@@ -24,6 +24,7 @@ features:
   ewma_short_half_life_days: 28.0
   ewma_long_half_life_days: 540.0
   eb_prior_strength_svpt: 300.0
+  eb_subsurface_prior_strength_svpt: 1500.0
   eb_short_prior_strength_svpt: 120.0
   recent_matches_window: 8
   recent_matches_decay: 0.90

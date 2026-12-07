@@ -217,9 +217,15 @@ class LiveFeatureContext:
         a_elo = self.elo_tracker.get_pre_match(tour_u, meta_a.player_id, surface, match_ordinal)
         b_elo = self.elo_tracker.get_pre_match(tour_u, meta_b.player_id, surface, match_ordinal)
 
-        a_rates = self.rate_tracker.get_pre_match(tour_u, meta_a.player_id, surface, match_ordinal)
-        b_rates = self.rate_tracker.get_pre_match(tour_u, meta_b.player_id, surface, match_ordinal)
-        base = self.rate_tracker.get_tour_surface_baseline(tour_u, surface, match_ordinal)
+        a_rates = self.rate_tracker.get_pre_match(
+            tour_u, meta_a.player_id, surface, match_ordinal, indoor=indoor
+        )
+        b_rates = self.rate_tracker.get_pre_match(
+            tour_u, meta_b.player_id, surface, match_ordinal, indoor=indoor
+        )
+        base = self.rate_tracker.get_tour_surface_baseline(
+            tour_u, surface, match_ordinal, indoor=indoor
+        )
 
         court = self.court_tracker.get_pre_match(
             tour=tour_u,

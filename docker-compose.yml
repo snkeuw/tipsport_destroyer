@@ -1,0 +1,45 @@
+# Multi-container setup serving FastAPI (port 8000) and Streamlit UI (port 8501)
+services:
+  api:
+    build: .
+    image: tennis-fair-pricer:latest
+    container_name: tennis-pricer-api
+    command: ["uvicorn", "tennis_fair_pricer.api.app:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data/artifacts:/app/data/artifacts:ro
+      - ./configs:/app/configs:ro
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+
+  ui:
+    build: .
+    image: tennis-fair-pricer:latest
+    container_name: tennis-pricer-ui
+    command:
+      [
+        "streamlit",
+        "run",
+        "src/tennis_fair_pricer/ui/dashboard.py",
+        "--server.address",
+        "0.0.0.0",
+        "--server.port",
+        "8501",
+        "--server.headless",
+        "true",
+      ]
+    ports:
+      - "8501:8501"
+    volumes:
+      - ./data/artifacts:/app/data/artifacts:ro
+      - ./configs:/app/configs:ro
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
