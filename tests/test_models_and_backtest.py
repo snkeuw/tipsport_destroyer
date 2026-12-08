@@ -138,3 +138,40 @@ def test_compute_sample_weights_recency_decay() -> None:
     assert decayed_w[2] == 80.0  # newest row has age=0
     assert 48.0 < decayed_w[1] < 52.0  # ~2 years old -> ~0.5 * 100
     assert 24.0 < decayed_w[0] < 26.0  # ~4 years old -> ~0.25 * 100
+
+
+def test_structural_surface_calibration_lookup_and_persistence(
+    tmp_path: Path,
+    synthetic_dataset_factory: Callable[..., tuple[pd.DataFrame, pd.DataFrame]],
+) -> None:
+    """Surface-specific kappas and spw_day_stds fall back cleanly and persist on disk."""
+    _, feat = synthetic_dataset_factory(n_matches=160, seed=7, n_players=10, tourney_group_size=8)
+    train_df = feat[feat["season_year"] == 2022].reset_index(drop=True)
+    val_df = feat[feat["season_year"] == 2023].reset_index(drop=True)
+
+    # Synthetic 2023 has ~80 matches across surfaces, so lowering min_surface_matches triggers fit
+    model = StructuralPricerModel.fit(
+        train_df,
+        val_df,
+        tours=["ATP", "WTA"],
+        model_type="lightgbm",
+        min_surface_matches=5,
+        surface_shrinkage_matches=50.0,
+    )
+    assert len(model.surface_kappas) > 0
+    assert len(model.surface_spw_day_stds) > 0
+
+    # Inject distinct sentinel overrides to verify lookup + fallback + joblib roundtrip
+    model.surface_kappas[("ATP", "Clay", "aces")] = 199.0
+    model.surface_spw_day_stds[("ATP", "Grass")] = 0.031
+
+    assert model._get_kappa("ATP", "Clay", "aces") == 199.0
+    assert model._get_kappa("ATP", "Unknown", "aces") == model.kappas[("ATP", "aces")]
+    assert model._get_spw_day_std("ATP", "Grass") == 0.031
+    assert model._get_spw_day_std("ATP", "Carpet") == model.spw_day_stds["ATP"]
+
+    path = tmp_path / "surf_model.joblib"
+    model.save(path)
+    reloaded = StructuralPricerModel.load(path)
+    assert reloaded._get_kappa("ATP", "Clay", "aces") == 199.0
+    assert reloaded._get_spw_day_std("ATP", "Grass") == 0.031

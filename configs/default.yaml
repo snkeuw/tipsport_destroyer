@@ -35,7 +35,7 @@ features:
   same_tourney_prior_matches: 10
 
 simulation:
-  n_paths: 10000
+  n_paths: 25000
   random_seed: 42
   min_serve_prob: 0.35
   max_serve_prob: 0.85

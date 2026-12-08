@@ -1,5 +1,6 @@
 """Combined Structural Probabilistic Engine (Rate ML + BO3 Simulator + Beta-Binomial)."""
 
+from collections import Counter
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -150,34 +151,29 @@ def _fit_spw_day_std(
     seed: int = 42,
 ) -> float:
     """Calibrate match-day serve form shock ``spw_day_std`` on validation BO3 matches."""
-    step = max(1, len(p_spw_a) // 400)
-    pa_sub = p_spw_a[::step]
-    pb_sub = p_spw_b[::step]
-    target_mean = float(np.mean(actual_total_svpt[::step]))
-    pairs = [
-        (round(float(a) * 200.0) / 200.0, round(float(b) * 200.0) / 200.0)
-        for a, b in zip(pa_sub, pb_sub, strict=False)
-    ]
+    target_mean = float(np.mean(actual_total_svpt))
+    pair_counts = Counter(
+        (round(float(a) * 100.0) / 100.0, round(float(b) * 100.0) / 100.0)
+        for a, b in zip(p_spw_a, p_spw_b, strict=False)
+    )
+    unique_pairs = list(pair_counts.keys())
+    weights = np.array([pair_counts[p] for p in unique_pairs], dtype=np.float64)
+    weights /= float(weights.sum())
 
     def _sq_err(day_std: float) -> float:
-        cache: dict[tuple[float, float], float] = {}
-        sim_means: list[float] = []
-        for idx, pair in enumerate(pairs):
-            val = cache.get(pair)
-            if val is None:
-                sim = simulate_bo3_matches(
-                    pair[0],
-                    pair[1],
-                    n_paths=180,
-                    seed=seed + idx,
-                    spw_day_std=day_std,
-                    min_prob=min_prob,
-                    max_prob=max_prob,
-                )
-                val = sim.mean_svpt_a + sim.mean_svpt_b
-                cache[pair] = val
-            sim_means.append(val)
-        return (float(np.mean(sim_means)) - target_mean) ** 2
+        sim_means = np.empty(len(unique_pairs), dtype=np.float64)
+        for idx, pair in enumerate(unique_pairs):
+            sim = simulate_bo3_matches(
+                pair[0],
+                pair[1],
+                n_paths=180,
+                seed=seed + idx,
+                spw_day_std=day_std,
+                min_prob=min_prob,
+                max_prob=max_prob,
+            )
+            sim_means[idx] = sim.mean_svpt_a + sim.mean_svpt_b
+        return (float(np.dot(sim_means, weights)) - target_mean) ** 2
 
     res = minimize_scalar(
         _sq_err,
@@ -196,8 +192,16 @@ class StructuralPricerModel:
     kappas: dict[tuple[str, str], float]
     model_type: Literal["lightgbm", "ridge"]
     spw_day_stds: dict[str, float] = field(default_factory=dict)
+    surface_kappas: dict[tuple[str, str, str], float] = field(default_factory=dict)
+    surface_spw_day_stds: dict[tuple[str, str], float] = field(default_factory=dict)
     min_serve_prob: float = 0.35
     max_serve_prob: float = 0.85
+
+    def _get_kappa(self, tour: str, surface: str, stat: str) -> float:
+        return self.surface_kappas.get((tour, surface, stat), self.kappas[(tour, stat)])
+
+    def _get_spw_day_std(self, tour: str, surface: str) -> float:
+        return self.surface_spw_day_stds.get((tour, surface), self.spw_day_stds.get(tour, 0.0))
 
     @classmethod
     def fit(
@@ -210,11 +214,21 @@ class StructuralPricerModel:
         max_serve_prob: float = 0.85,
         recency_half_life_years: float | None = None,
         feature_cols: tuple[str, ...] | None = None,
+        use_surface_calibration: bool = True,
+        min_surface_matches: int = 80,
+        surface_shrinkage_matches: float = 250.0,
     ) -> "StructuralPricerModel":
         """Train per-tour rate models and estimate Beta-Binomial ``kappa`` on validation."""
         bundles: dict[str, TourRateModelBundle] = {}
         kappas: dict[tuple[str, str], float] = {}
         spw_day_stds: dict[str, float] = {}
+        surface_kappas: dict[tuple[str, str, str], float] = {}
+        surface_spw_day_stds: dict[tuple[str, str], float] = {}
+
+        stat_specs = (
+            ("aces", "target_a_aces", "target_b_aces", "p_ace_a", "p_ace_b"),
+            ("double_faults", "target_a_df", "target_b_df", "p_df_a", "p_df_b"),
+        )
 
         for tour in tours:
             tr_tour = train_rate_df[train_rate_df["tour"] == tour]
@@ -238,10 +252,7 @@ class StructuralPricerModel:
             svpt = np.concatenate(
                 [cal_df["target_a_svpt"].to_numpy(), cal_df["target_b_svpt"].to_numpy()]
             )
-            for stat, ta, tb, pa_col, pb_col in (
-                ("aces", "target_a_aces", "target_b_aces", "p_ace_a", "p_ace_b"),
-                ("double_faults", "target_a_df", "target_b_df", "p_df_a", "p_df_b"),
-            ):
+            for stat, ta, tb, pa_col, pb_col in stat_specs:
                 counts = np.concatenate([cal_df[ta].to_numpy(), cal_df[tb].to_numpy()])
                 p_hat = np.concatenate([preds[pa_col].to_numpy(), preds[pb_col].to_numpy()])
                 kappas[(tour, stat)] = fit_beta_binomial_kappa(counts, svpt, p_hat)
@@ -263,11 +274,67 @@ class StructuralPricerModel:
             else:
                 spw_day_stds[tour] = 0.0
 
+            if use_surface_calibration and "surface" in cal_df.columns:
+                for surf in ("Hard", "Clay", "Grass"):
+                    surf_cal = cal_df[cal_df["surface"] == surf]
+                    if len(surf_cal) >= min_surface_matches:
+                        surf_preds = preds.loc[surf_cal.index]
+                        s_svpt = np.concatenate(
+                            [
+                                surf_cal["target_a_svpt"].to_numpy(),
+                                surf_cal["target_b_svpt"].to_numpy(),
+                            ]
+                        )
+                        w_s = float(len(surf_cal)) / (
+                            float(len(surf_cal)) + float(surface_shrinkage_matches)
+                        )
+                        for stat, ta, tb, pa_col, pb_col in stat_specs:
+                            s_counts = np.concatenate(
+                                [surf_cal[ta].to_numpy(), surf_cal[tb].to_numpy()]
+                            )
+                            s_p_hat = np.concatenate(
+                                [surf_preds[pa_col].to_numpy(), surf_preds[pb_col].to_numpy()]
+                            )
+                            k_raw = fit_beta_binomial_kappa(s_counts, s_svpt, s_p_hat)
+                            k_tour = kappas[(tour, stat)]
+                            k_shrunk = float(
+                                np.exp(
+                                    w_s * np.log(max(k_raw, 1e-6))
+                                    + (1.0 - w_s) * np.log(max(k_tour, 1e-6))
+                                )
+                            )
+                            surface_kappas[(tour, surf, stat)] = k_shrunk
+
+                    if not cal_bo3.empty and "surface" in cal_bo3.columns:
+                        surf_bo3 = cal_bo3[cal_bo3["surface"] == surf]
+                        if len(surf_bo3) >= min_surface_matches:
+                            sb_preds = preds.loc[surf_bo3.index]
+                            sb_tot = (
+                                surf_bo3["target_a_svpt"].to_numpy(dtype=np.float64)
+                                + surf_bo3["target_b_svpt"].to_numpy(dtype=np.float64)
+                            )
+                            d_raw = _fit_spw_day_std(
+                                sb_preds["p_spw_a"].to_numpy(dtype=np.float64),
+                                sb_preds["p_spw_b"].to_numpy(dtype=np.float64),
+                                sb_tot,
+                                min_prob=min_serve_prob,
+                                max_prob=max_serve_prob,
+                            )
+                            d_tour = spw_day_stds[tour]
+                            w_b = float(len(surf_bo3)) / (
+                                float(len(surf_bo3)) + float(surface_shrinkage_matches)
+                            )
+                            surface_spw_day_stds[(tour, surf)] = float(
+                                w_b * d_raw + (1.0 - w_b) * d_tour
+                            )
+
         return cls(
             rate_bundles=bundles,
             kappas=kappas,
             model_type=model_type,
             spw_day_stds=spw_day_stds,
+            surface_kappas=surface_kappas,
+            surface_spw_day_stds=surface_spw_day_stds,
             min_serve_prob=min_serve_prob,
             max_serve_prob=max_serve_prob,
         )
@@ -300,7 +367,7 @@ class StructuralPricerModel:
     def predict_match_distribution(
         self,
         match_row: pd.DataFrame | pd.Series | dict[str, object],
-        n_paths: int = 10_000,
+        n_paths: int = 25_000,
         seed: int = 42,
         ml_odds: tuple[float, float] | None = None,
         margin_method: Literal["proportional", "power"] = "power",
@@ -316,6 +383,7 @@ class StructuralPricerModel:
             row_df = match_row.iloc[[0]].copy()
 
         tour = str(row_df["tour"].iloc[0])
+        surface = str(row_df["surface"].iloc[0]) if "surface" in row_df.columns else "Unknown"
         bundle = self.rate_bundles[tour]
         rates = bundle.predict_match_rates(
             row_df, min_spw=self.min_serve_prob, max_spw=self.max_serve_prob
@@ -328,7 +396,7 @@ class StructuralPricerModel:
         p_df_a = float(rates["p_df_a"])
         p_df_b = float(rates["p_df_b"])
 
-        day_std = self.spw_day_stds.get(tour, 0.0)
+        day_std = self._get_spw_day_std(tour, surface)
         p_spw_a, p_spw_b, market_calibrated = self._maybe_calibrate_spw(
             p_spw_a, p_spw_b, ml_odds, day_std=day_std, margin_method=margin_method
         )
@@ -342,8 +410,8 @@ class StructuralPricerModel:
             min_prob=self.min_serve_prob,
             max_prob=self.max_serve_prob,
         )
-        k_ace = self.kappas[(tour, "aces")]
-        k_df = self.kappas[(tour, "double_faults")]
+        k_ace = self._get_kappa(tour, surface, "aces")
+        k_df = self._get_kappa(tour, surface, "double_faults")
 
         rng = np.random.default_rng(seed + 101)
         aces_a = sample_beta_binomial(rng, sim.svpt_a, p_ace_a, k_ace)
@@ -418,15 +486,18 @@ class StructuralPricerModel:
         ] = {}
 
         for tour, idx_labels in bo3_df.groupby("tour").groups.items():
+            tour_str = str(tour)
             pos = bo3_df.index.get_indexer(idx_labels)
             sub = bo3_df.loc[idx_labels]
-            bundle = self.rate_bundles[str(tour)]
+            bundle = self.rate_bundles[tour_str]
             rates = bundle.predict_match_rates(
                 sub, min_spw=self.min_serve_prob, max_spw=self.max_serve_prob
             )
-            k_ace = self.kappas[(str(tour), "aces")]
-            k_df = self.kappas[(str(tour), "double_faults")]
-            day_std = self.spw_day_stds.get(str(tour), 0.0)
+            surface_arr = (
+                sub["surface"].astype(str).to_numpy()
+                if "surface" in sub.columns
+                else np.full(len(sub), "Unknown", dtype=object)
+            )
 
             has_odds = (
                 use_market_odds
@@ -444,6 +515,11 @@ class StructuralPricerModel:
             df_b_arr = rates["p_df_b"].to_numpy(dtype=np.float64)
 
             for local_i, row_pos in enumerate(pos):
+                surf = str(surface_arr[local_i])
+                day_std = self._get_spw_day_std(tour_str, surf)
+                k_ace = self._get_kappa(tour_str, surf, "aces")
+                k_df = self._get_kappa(tour_str, surf, "double_faults")
+
                 pa = float(spw_a_arr[local_i])
                 pb = float(spw_b_arr[local_i])
                 if has_odds and ml_a_arr is not None and ml_b_arr is not None:

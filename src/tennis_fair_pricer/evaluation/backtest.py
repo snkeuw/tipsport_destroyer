@@ -277,6 +277,12 @@ def run_backtest_pipeline(
         "holdout_matches": int(len(holdout_bo3)),
         "kappas": {f"{t}_{s}": float(v) for (t, s), v in struct_lgbm.kappas.items()},
         "spw_day_stds": {t: float(v) for t, v in struct_lgbm.spw_day_stds.items()},
+        "surface_kappas": {
+            f"{t}_{sf}_{s}": float(v) for (t, sf, s), v in struct_lgbm.surface_kappas.items()
+        },
+        "surface_spw_day_stds": {
+            f"{t}_{sf}": float(v) for (t, sf), v in struct_lgbm.surface_spw_day_stds.items()
+        },
         "direct_lgbm_dispersions": {
             f"{t}_{s}": float(v) for (t, s), v in direct_lgbm.dispersions.items()
         },

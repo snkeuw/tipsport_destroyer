@@ -389,7 +389,7 @@ def price(
     margin_method: Annotated[
         str, typer.Option("--margin-method", help="Margin method: power or proportional.")
     ] = "power",
-    n_paths: Annotated[int, typer.Option("--n-paths", help="Monte Carlo paths.")] = 10_000,
+    n_paths: Annotated[int, typer.Option("--n-paths", help="Monte Carlo paths.")] = 25_000,
     config: ConfigOption = None,
 ) -> None:
     """Price Aces and Double Faults for an upcoming ATP/WTA BO3 match."""

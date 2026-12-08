@@ -28,7 +28,7 @@ def test_load_default_config_succeeds() -> None:
     assert cfg.data.start_year == 2013
     assert cfg.data.holdout_start_year == 2025
     assert cfg.data.target_best_of == 3
-    assert cfg.simulation.n_paths == 10_000
+    assert cfg.simulation.n_paths == 25_000
     assert cfg.pricing.default_margin == 0.0
 
 
@@ -91,4 +91,4 @@ def test_cli_show_config_command() -> None:
 
     assert result.exit_code == 0
     parsed = AppConfig.model_validate_json(result.stdout)
-    assert parsed.simulation.n_paths == 10_000
+    assert parsed.simulation.n_paths == 25_000

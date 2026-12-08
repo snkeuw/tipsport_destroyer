@@ -179,7 +179,7 @@ def _game_outcome_cdf(
 def _simulate_bo3_fixed(
     p_spw_a: float,
     p_spw_b: float,
-    n_paths: int = 10_000,
+    n_paths: int = 25_000,
     seed: int = 42,
 ) -> Bo3SimulationResult:
     """Simulate ``n_paths`` Best-of-3 matches with fixed point-win probabilities."""
@@ -299,7 +299,7 @@ def _simulate_bo3_fixed(
 def simulate_bo3_matches(
     p_spw_a: float,
     p_spw_b: float,
-    n_paths: int = 10_000,
+    n_paths: int = 25_000,
     seed: int = 42,
     spw_day_std: float = 0.0,
     min_prob: float = 0.35,

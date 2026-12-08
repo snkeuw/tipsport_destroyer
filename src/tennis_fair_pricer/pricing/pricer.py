@@ -349,7 +349,7 @@ def price_upcoming_match(
     ladder_steps: int = 3,
     margin: float = 0.0,
     margin_method: Literal["proportional", "power"] = "power",
-    n_paths: int = 10_000,
+    n_paths: int = 25_000,
     seed: int = 42,
 ) -> tuple[MatchDistribution, MatchPricingResult]:
     """End-to-end helper: build live features, simulate BO3 match, and price all markets."""

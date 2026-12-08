@@ -62,7 +62,7 @@ class PriceRequest(BaseModel):
     ml_odds_b: float | None = Field(default=None, gt=1.0)
     margin: float = Field(default=0.0, ge=0.0, le=0.10)
     margin_method: Literal["power", "proportional"] = "power"
-    n_paths: int = Field(default=10_000, ge=500, le=50_000)
+    n_paths: int = Field(default=25_000, ge=500, le=50_000)
 
     @model_validator(mode="after")
     def validate_request(self) -> "PriceRequest":
@@ -86,6 +86,8 @@ class BacktestSummaryResponse(BaseModel):
     holdout_matches: int
     kappas: dict[str, float]
     spw_day_stds: dict[str, float] = Field(default_factory=dict)
+    surface_kappas: dict[str, float] = Field(default_factory=dict)
+    surface_spw_day_stds: dict[str, float] = Field(default_factory=dict)
     holdout_metrics: list[dict[str, Any]]
     surface_metrics: list[dict[str, Any]]
     walk_forward_metrics: list[dict[str, Any]]
