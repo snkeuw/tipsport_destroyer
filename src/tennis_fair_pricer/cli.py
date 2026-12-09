@@ -1,5 +1,6 @@
 """Command-line interface for tennis-fair-pricer."""
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -469,12 +470,30 @@ def benchmark_compare(
 def serve_api(
     host: Annotated[str, typer.Option("--host", help="Bind host.")] = "127.0.0.1",
     port: Annotated[int, typer.Option("--port", help="Bind port.")] = 8000,
+    workers: Annotated[
+        int,
+        typer.Option("--workers", "-w", min=1, help="Number of Uvicorn worker processes."),
+    ] = 1,
     reload: Annotated[bool, typer.Option("--reload", help="Enable auto-reload.")] = False,
 ) -> None:
     """Launch the FastAPI REST service with interactive Swagger docs at /docs."""
+    if reload and workers > 1:
+        typer.echo("Error: --reload cannot be combined with --workers > 1.", err=True)
+        raise typer.Exit(code=2)
+
+    if workers > 1:
+        for env_var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+            os.environ.setdefault(env_var, "1")
+
     import uvicorn
 
-    uvicorn.run("tennis_fair_pricer.api.app:app", host=host, port=port, reload=reload)
+    uvicorn.run(
+        "tennis_fair_pricer.api.app:app",
+        host=host,
+        port=port,
+        workers=workers if workers > 1 else None,
+        reload=reload,
+    )
 
 
 @app.command("serve-ui")

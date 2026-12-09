@@ -3,7 +3,8 @@ FROM python:3.11-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+    PIP_NO_CACHE_DIR=1 \
+    API_WORKERS=2
 
 # Install OpenMP runtime (required by LightGBM) and curl (for container healthchecks)
 RUN apt-get update \
@@ -30,4 +31,4 @@ USER appuser
 
 EXPOSE 8000
 
-CMD ["uvicorn", "tennis_fair_pricer.api.app:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["sh", "-c", "exec tennis-pricer serve-api --host 0.0.0.0 --port 8000 --workers \"${API_WORKERS}\""]

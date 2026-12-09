@@ -2,6 +2,9 @@
 
 import json
 import math
+import threading
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -44,6 +47,7 @@ class _ServiceContainer:
         self._live_ctx = live_ctx
         self._backtest_summary = backtest_summary
         self._loaded_from_disk = model is not None and live_ctx is not None
+        self._lock = threading.Lock()
 
     @property
     def cfg(self) -> AppConfig:
@@ -52,18 +56,29 @@ class _ServiceContainer:
         return self._cfg
 
     def _ensure_artifacts(self) -> None:
-        if self._model is None:
-            model_path = self.cfg.paths.artifacts_dir / MODEL_ARTIFACT_NAME
-            if model_path.is_file():
-                self._model = StructuralPricerModel.load(model_path)
-        if self._live_ctx is None:
-            ctx_path = self.cfg.paths.artifacts_dir / LIVE_CONTEXT_ARTIFACT_NAME
-            if ctx_path.is_file():
-                self._live_ctx = LiveFeatureContext.load(ctx_path)
-        if self._backtest_summary is None:
-            summary_path = self.cfg.paths.artifacts_dir / BACKTEST_SUMMARY_NAME
-            if summary_path.is_file():
-                self._backtest_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        if (
+            self._model is not None
+            and self._live_ctx is not None
+            and self._backtest_summary is not None
+        ):
+            return
+        with self._lock:
+            if self._model is None:
+                model_path = self.cfg.paths.artifacts_dir / MODEL_ARTIFACT_NAME
+                if model_path.is_file():
+                    self._model = StructuralPricerModel.load(model_path)
+            if self._live_ctx is None:
+                ctx_path = self.cfg.paths.artifacts_dir / LIVE_CONTEXT_ARTIFACT_NAME
+                if ctx_path.is_file():
+                    self._live_ctx = LiveFeatureContext.load(ctx_path)
+            if self._backtest_summary is None:
+                summary_path = self.cfg.paths.artifacts_dir / BACKTEST_SUMMARY_NAME
+                if summary_path.is_file():
+                    self._backtest_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+
+    def preload(self) -> None:
+        """Eagerly load available artifacts from disk once at worker startup."""
+        self._ensure_artifacts()
 
     def get_model(self) -> StructuralPricerModel:
         self._ensure_artifacts()
@@ -123,6 +138,11 @@ def create_app(
         config_path=config_path,
     )
 
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        container.preload()
+        yield
+
     api = FastAPI(
         title="Tennis Fair-Value Pricing Engine",
         description=(
@@ -130,6 +150,7 @@ def create_app(
             "Aces and Double Faults."
         ),
         version=__version__,
+        lifespan=lifespan,
     )
 
     @api.get("/health", response_model=HealthResponse, tags=["system"])

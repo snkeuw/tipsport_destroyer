@@ -4,7 +4,9 @@ services:
     build: .
     image: tennis-fair-pricer:latest
     container_name: tennis-pricer-api
-    command: ["uvicorn", "tennis_fair_pricer.api.app:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      API_WORKERS: "${API_WORKERS:-2}"
+    command: ["tennis-pricer", "serve-api", "--host", "0.0.0.0", "--port", "8000", "--workers", "${API_WORKERS:-2}"]
     ports:
       - "8000:8000"
     volumes:
@@ -15,7 +17,7 @@ services:
       interval: 15s
       timeout: 5s
       retries: 5
-      start_period: 15s
+      start_period: 20s
     restart: unless-stopped
 
   ui:
