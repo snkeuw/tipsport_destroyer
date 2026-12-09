@@ -4,6 +4,7 @@ from tennis_fair_pricer.evaluation.backtest import (
     BACKTEST_HOLDOUT_CSV,
     BACKTEST_SUMMARY_NAME,
     MODEL_ARTIFACT_NAME,
+    fit_production_model,
     run_backtest_pipeline,
 )
 from tennis_fair_pricer.evaluation.benchmark import (
@@ -30,6 +31,7 @@ __all__ = [
     "discrete_crps",
     "discrete_nll",
     "evaluate_predictions",
+    "fit_production_model",
     "half_line_metrics",
     "pit_histogram",
     "pit_ks_stat",

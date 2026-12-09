@@ -25,6 +25,7 @@ from tennis_fair_pricer.data import (
 from tennis_fair_pricer.evaluation import (
     MODEL_ARTIFACT_NAME,
     compare_to_benchmark_csv,
+    fit_production_model,
     run_backtest_pipeline,
 )
 from tennis_fair_pricer.features import (
@@ -468,6 +469,54 @@ def backtest(
             wf_agg[col] = wf_agg[col].round(4)
         typer.echo("\n=== Expanding Walk-Forward Mean Player Metrics (2022-2024) ===")
         typer.echo(wf_agg.to_string(index=False))
+
+
+@app.command("train-prod")
+def train_prod(
+    val_years: Annotated[
+        int,
+        typer.Option(
+            "--val-years",
+            min=1,
+            max=4,
+            help="Number of most recent seasons used for validation and calibration.",
+        ),
+    ] = 2,
+    config: ConfigOption = None,
+) -> None:
+    """Fit rolling production model on latest seasons without touching backtest artifacts."""
+    cfg = _load_or_exit(config)
+    try:
+        feat_df = load_features_parquet(cfg.paths.processed_dir)
+    except FileNotFoundError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    t0 = perf_counter()
+    try:
+        _, meta = fit_production_model(
+            features_df=feat_df,
+            cfg=cfg,
+            val_years=val_years,
+            save_artifact=True,
+        )
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    elapsed = perf_counter() - t0
+    typer.echo(
+        f"Production model fitted in {elapsed:.1f}s | "
+        f"Train ({meta['train_years']})={meta['train_matches']:,} | "
+        f"Val/Cal ({meta['val_years']})={meta['val_matches']:,}"
+    )
+    typer.echo(f"Global kappas: {meta['kappas']}")
+    typer.echo(f"Global spw_day_stds: {meta['spw_day_stds']}")
+    if meta["surface_kappas"]:
+        typer.echo(f"Surface kappas: {meta['surface_kappas']}")
+    if meta["surface_spw_day_stds"]:
+        typer.echo(f"Surface spw_day_stds: {meta['surface_spw_day_stds']}")
+    typer.echo(f"Saved production model -> {meta['artifact_path']}")
 
 
 def _load_or_build_live_context(cfg: AppConfig) -> LiveFeatureContext:

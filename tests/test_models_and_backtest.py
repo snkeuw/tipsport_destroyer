@@ -6,10 +6,14 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from tennis_fair_pricer.config import load_config
 from tennis_fair_pricer.evaluation import (
+    BACKTEST_SUMMARY_NAME,
+    MODEL_ARTIFACT_NAME,
     discrete_crps,
     discrete_nll,
     evaluate_predictions,
+    fit_production_model,
     randomized_pit,
 )
 from tennis_fair_pricer.models import (
@@ -175,3 +179,39 @@ def test_structural_surface_calibration_lookup_and_persistence(
     reloaded = StructuralPricerModel.load(path)
     assert reloaded._get_kappa("ATP", "Clay", "aces") == 199.0
     assert reloaded._get_spw_day_std("ATP", "Grass") == 0.031
+
+
+def test_fit_production_model_uses_latest_years_and_preserves_backtest_summary(
+    tmp_path: Path,
+    synthetic_dataset_factory: Callable[..., tuple[pd.DataFrame, pd.DataFrame]],
+) -> None:
+    """fit_production_model splits on latest val_years and leaves backtest_summary.json intact."""
+    _, feat = synthetic_dataset_factory(n_matches=120, seed=42, n_players=10, tourney_group_size=6)
+    # Remap synthetic 2022/2023 into 4 seasons spanning 2015-2018
+    df = pd.concat([feat, feat.copy()], ignore_index=True)
+    n = len(feat)
+    half = n // 2
+    df.loc[: half - 1, "season_year"] = 2015
+    df.loc[half : n - 1, "season_year"] = 2016
+    df.loc[n : n + half - 1, "season_year"] = 2017
+    df.loc[n + half :, "season_year"] = 2018
+
+    artifacts_dir = tmp_path / "artifacts"
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    summary_path = artifacts_dir / BACKTEST_SUMMARY_NAME
+    summary_sentinel = '{"frozen_holdout": "keep_me"}'
+    summary_path.write_text(summary_sentinel, encoding="utf-8")
+
+    base_cfg = load_config()
+    cfg = base_cfg.model_copy(
+        update={"paths": base_cfg.paths.model_copy(update={"artifacts_dir": artifacts_dir})}
+    )
+
+    _, meta = fit_production_model(
+        df, cfg, val_years=2, model_type="ridge", save_artifact=True
+    )
+
+    assert meta["train_years"] == "2015-2016"
+    assert meta["val_years"] == "2017-2018"
+    assert (artifacts_dir / MODEL_ARTIFACT_NAME).is_file()
+    assert summary_path.read_text(encoding="utf-8") == summary_sentinel

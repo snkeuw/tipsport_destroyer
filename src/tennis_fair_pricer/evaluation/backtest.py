@@ -3,7 +3,7 @@
 import json
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -302,3 +302,73 @@ def run_backtest_pipeline(
         )
 
     return summary
+
+
+def fit_production_model(
+    features_df: pd.DataFrame,
+    cfg: AppConfig,
+    val_years: int = 2,
+    model_type: Literal["lightgbm", "ridge"] = "lightgbm",
+    save_artifact: bool = True,
+) -> tuple[StructuralPricerModel, dict[str, Any]]:
+    """Fit a rolling-window production model on latest seasons without touching backtest files."""
+    if val_years < 1:
+        raise ValueError(f"val_years must be >= 1, got {val_years}")
+    if features_df.empty:
+        raise ValueError("Cannot fit production model on an empty feature DataFrame.")
+
+    max_year = int(features_df["season_year"].max())
+    val_start = max_year - val_years + 1
+    if val_start <= cfg.data.warmup_end_year + 1:
+        raise ValueError(
+            f"Validation start year ({val_start}) leaves no post-warmup training seasons "
+            f"(warmup_end_year={cfg.data.warmup_end_year})."
+        )
+
+    train_rate = features_df[
+        (features_df["season_year"] > cfg.data.warmup_end_year)
+        & (features_df["season_year"] < val_start)
+        & features_df["use_for_rate_history"]
+    ].reset_index(drop=True)
+    val_bo3 = features_df[
+        (features_df["season_year"] >= val_start)
+        & (features_df["season_year"] <= max_year)
+        & features_df["use_for_bo3_eval"]
+    ].reset_index(drop=True)
+
+    if train_rate.empty or val_bo3.empty:
+        raise ValueError(
+            f"Insufficient rows for production fit (train_rate={len(train_rate)}, "
+            f"val_bo3={len(val_bo3)})."
+        )
+
+    model = StructuralPricerModel.fit(
+        train_rate,
+        val_bo3,
+        tours=cfg.data.tours,
+        model_type=model_type,
+        min_serve_prob=cfg.simulation.min_serve_prob,
+        max_serve_prob=cfg.simulation.max_serve_prob,
+        recency_half_life_years=cfg.modeling.train_recency_half_life_years,
+    )
+
+    artifact_path = Path(cfg.paths.artifacts_dir) / MODEL_ARTIFACT_NAME
+    if save_artifact:
+        model.save(artifact_path)
+
+    meta: dict[str, Any] = {
+        "train_years": f"{cfg.data.warmup_end_year + 1}-{val_start - 1}",
+        "val_years": f"{val_start}-{max_year}",
+        "train_matches": int(len(train_rate)),
+        "val_matches": int(len(val_bo3)),
+        "kappas": {f"{t}_{s}": float(v) for (t, s), v in model.kappas.items()},
+        "spw_day_stds": {t: float(v) for t, v in model.spw_day_stds.items()},
+        "surface_kappas": {
+            f"{t}_{sf}_{s}": float(v) for (t, sf, s), v in model.surface_kappas.items()
+        },
+        "surface_spw_day_stds": {
+            f"{t}_{sf}": float(v) for (t, sf), v in model.surface_spw_day_stds.items()
+        },
+        "artifact_path": str(artifact_path),
+    }
+    return model, meta
