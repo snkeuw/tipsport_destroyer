@@ -20,6 +20,7 @@ from tennis_fair_pricer.data import (
     load_silver_parquet,
     run_eda_summary,
     save_silver_parquet,
+    sync_tml_data,
 )
 from tennis_fair_pricer.evaluation import (
     MODEL_ARTIFACT_NAME,
@@ -124,6 +125,132 @@ def eda(config: ConfigOption = None) -> None:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
     _print_eda_tables(summary)
+
+
+def _snapshot_silver_stats(processed_dir: Path) -> tuple[int, dict[str, tuple[int, str]]]:
+    try:
+        prev_df = load_silver_parquet(processed_dir)
+    except FileNotFoundError:
+        return 0, {}
+    per_tour: dict[str, tuple[int, str]] = {}
+    for tour, grp in prev_df.groupby("tour"):
+        per_tour[str(tour)] = (len(grp), str(grp["tourney_date"].max().date()))
+    return len(prev_df), per_tour
+
+
+@app.command("sync-data")
+def sync_data(
+    year: Annotated[
+        int | None,
+        typer.Option("--year", help="Season year to sync (defaults to config end_year)."),
+    ] = None,
+    include_ongoing: Annotated[
+        bool,
+        typer.Option("--include-ongoing/--no-ongoing", help="Also sync ongoing tournament CSVs."),
+    ] = True,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Validate remote updates without modifying local files."),
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Re-download even when Content-Length matches."),
+    ] = False,
+    rebuild_features: Annotated[
+        bool,
+        typer.Option("--rebuild-features", help="Also rebuild features_match.parquet."),
+    ] = False,
+    config: ConfigOption = None,
+) -> None:
+    """Synchronize latest TML yearly & ongoing CSVs, Silver/DuckDB, and live context."""
+    cfg = _load_or_exit(config)
+    sync_year = cfg.data.end_year if year is None else year
+    effective_end_year = max(cfg.data.end_year, sync_year)
+
+    prev_total, prev_by_tour = (
+        (0, {}) if dry_run else _snapshot_silver_stats(cfg.paths.processed_dir)
+    )
+
+    t0 = perf_counter()
+    try:
+        results = sync_tml_data(
+            raw_dir=cfg.paths.raw_dir,
+            tours=cfg.data.tours,
+            year=sync_year,
+            include_ongoing=include_ongoing,
+            dry_run=dry_run,
+            force=force,
+        )
+    except Exception as exc:
+        typer.echo(f"Sync failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    sync_rows = [
+        {
+            "tour": r.tour,
+            "kind": r.kind,
+            "status": r.status,
+            "old_rows": r.old_rows,
+            "new_rows": r.new_rows,
+            "delta": r.new_rows - r.old_rows,
+        }
+        for r in results
+    ]
+    typer.echo(f"\n=== TML Sync Summary (year={sync_year}, dry_run={dry_run}) ===")
+    typer.echo(pd.DataFrame(sync_rows).to_string(index=False))
+
+    if dry_run:
+        typer.echo("\nDry run complete; local files and artifacts were not modified.")
+        return
+
+    raw_df = load_raw_matches(
+        raw_dir=cfg.paths.raw_dir,
+        tours=cfg.data.tours,
+        start_year=cfg.data.start_year,
+        end_year=effective_end_year,
+        include_ongoing=include_ongoing,
+    )
+    odds_df = load_optional_ml_odds(
+        odds_dir=cfg.paths.raw_dir / "odds",
+        tours=cfg.data.tours,
+        start_year=cfg.data.start_year,
+        end_year=effective_end_year,
+    )
+    cleaned_df = clean_matches(raw_df=raw_df, odds_df=odds_df)
+    non_wo_raw = raw_df[
+        ~raw_df["score"].fillna("").str.contains(r"W/O|Walkover", case=False, regex=True)
+    ]
+    dedup_dropped = len(non_wo_raw) - len(cleaned_df)
+    parquet_path = save_silver_parquet(cleaned_df, cfg.paths.processed_dir)
+    build_duckdb_views(parquet_path=parquet_path, duckdb_path=cfg.paths.duckdb_path)
+
+    ctx = LiveFeatureContext.from_silver_df(cleaned_df, cfg.features)
+    ctx_path = ctx.save(cfg.paths.artifacts_dir / LIVE_CONTEXT_ARTIFACT_NAME)
+
+    if rebuild_features:
+        features_df = build_feature_table(cleaned_df, cfg.features)
+        feat_path = save_features_parquet(features_df, cfg.paths.processed_dir)
+        typer.echo(f"Rebuilt feature table ({len(features_df):,} rows) -> {feat_path}")
+
+    elapsed = perf_counter() - t0
+    new_total = len(cleaned_df)
+    typer.echo(
+        f"\nSilver matches: {prev_total:,} -> {new_total:,} (net {new_total - prev_total:+,}, "
+        f"dedup_dropped={max(0, dedup_dropped):,})"
+    )
+    for tour, grp in cleaned_df.groupby("tour"):
+        t_str = str(tour)
+        old_n, old_date = prev_by_tour.get(t_str, (0, "n/a"))
+        new_n = len(grp)
+        new_date = str(grp["tourney_date"].max().date())
+        typer.echo(
+            f"  {t_str}: {old_n:,} -> {new_n:,} ({new_n - old_n:+,}) | "
+            f"max_date: {old_date} -> {new_date}"
+        )
+    typer.echo(
+        f"Updated live context ({len(ctx.player_meta):,} players, as_of={ctx.as_of_date.date()}) "
+        f"in {elapsed:.1f}s -> {ctx_path}"
+    )
 
 
 @app.command("build-features")

@@ -342,6 +342,13 @@ def clean_matches(
     df = _attach_optional_odds(df, odds_df)
 
     df = df.drop_duplicates(subset=["match_id"], keep="first")
+    # Secondary guard for ongoing -> yearly transitions when match_num shifts
+    if "source_file" in df.columns:
+        is_ongoing = df["source_file"].astype(str).str.contains("ongoing", case=False, na=False)
+        if is_ongoing.any():
+            biz_cols = ["tour", "tourney_id", "winner_id", "loser_id", "round"]
+            is_biz_dup = df.duplicated(subset=biz_cols, keep="first")
+            df = df[~(is_ongoing & is_biz_dup)].copy()
     df = df.sort_values(
         ["tourney_date", "tourney_id", "round_order", "match_num", "tour"],
         kind="mergesort",

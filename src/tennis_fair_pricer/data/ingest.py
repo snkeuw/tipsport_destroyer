@@ -70,6 +70,7 @@ class RawMatchFile:
     path: Path
     tour: Literal["ATP", "WTA"]
     season_year: int
+    is_ongoing: bool = False
 
 
 def _extract_season_year(path: Path) -> int | None:
@@ -82,11 +83,14 @@ def discover_match_csvs(
     tours: list[str],
     start_year: int,
     end_year: int,
+    include_ongoing: bool = True,
 ) -> list[RawMatchFile]:
-    """Discover yearly ATP and WTA match CSV files within the requested season range.
+    """Discover yearly ATP/WTA and optional ongoing match CSV files.
 
     Inspects ``raw_dir/atp`` and ``raw_dir/wta`` first; if those subdirectories contain no
     matching files for a tour, falls back to scanning ``raw_dir`` directly using filename cues.
+    Yearly files are always ordered before ongoing tournament files so finalized records win
+    during deduplication.
     """
     discovered: list[RawMatchFile] = []
 
@@ -105,12 +109,26 @@ def discover_match_csvs(
                 candidates = [p for p in all_root_csvs if "wta" not in p.name.lower()]
 
         for path in candidates:
+            name_low = path.name.lower()
+            if "ongoing" in name_low:
+                if include_ongoing:
+                    discovered.append(
+                        RawMatchFile(
+                            path=path,
+                            tour=tour_upper,
+                            season_year=end_year,
+                            is_ongoing=True,
+                        )
+                    )
+                continue
             year = _extract_season_year(path)
             if year is None or not (start_year <= year <= end_year):
                 continue
             discovered.append(RawMatchFile(path=path, tour=tour_upper, season_year=year))
 
-    discovered.sort(key=lambda item: (item.tour, item.season_year, item.path.name))
+    discovered.sort(
+        key=lambda item: (item.is_ongoing, item.tour, item.season_year, item.path.name)
+    )
     if not discovered:
         raise FileNotFoundError(
             f"No match CSV files found under '{raw_dir}' for tours={tours} "
@@ -124,10 +142,15 @@ def load_raw_matches(
     tours: list[str],
     start_year: int,
     end_year: int,
+    include_ongoing: bool = True,
 ) -> pd.DataFrame:
     """Load and validate raw ATP/WTA CSV files into a single concatenated DataFrame."""
     files = discover_match_csvs(
-        raw_dir=raw_dir, tours=tours, start_year=start_year, end_year=end_year
+        raw_dir=raw_dir,
+        tours=tours,
+        start_year=start_year,
+        end_year=end_year,
+        include_ongoing=include_ongoing,
     )
     frames: list[pd.DataFrame] = []
 
@@ -138,12 +161,20 @@ def load_raw_matches(
             raise ValueError(
                 f"File '{item.path}' is missing required columns: {missing}"
             )
+        if df.empty:
+            continue
         df = df.copy()
         df["tour"] = item.tour
-        df["season_year"] = item.season_year
+        if item.is_ongoing:
+            derived_year = pd.to_numeric(df["tourney_date"], errors="coerce") // 10000
+            df["season_year"] = derived_year.fillna(item.season_year).astype("int32")
+        else:
+            df["season_year"] = item.season_year
         df["source_file"] = item.path.name
         frames.append(df)
 
+    if not frames:
+        raise ValueError(f"Discovered CSV files under '{raw_dir}' contained zero match rows.")
     return pd.concat(frames, ignore_index=True)
 
 

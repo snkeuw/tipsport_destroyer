@@ -2,16 +2,20 @@
 
 from pathlib import Path
 
+import httpx
 import numpy as np
 import pandas as pd
+import pytest
 
 from tennis_fair_pricer.data import (
     build_duckdb_views,
     clean_matches,
     discover_match_csvs,
+    load_raw_matches,
     load_silver_parquet,
     run_eda_summary,
     save_silver_parquet,
+    sync_tml_data,
 )
 from tennis_fair_pricer.data.ingest import REQUIRED_RAW_COLUMNS
 
@@ -249,3 +253,137 @@ def test_clean_matches_canonicalizes_tournament_aliases() -> None:
     assert cleaned.loc[10, "tourney_name"] == "'s-Hertogenbosch"
     assert cleaned.loc[11, "tourney_name"] == "WTA Finals"
     assert cleaned.loc[12, "tourney_name"] == "Cancun Finals"
+
+
+def test_discover_and_clean_ongoing_deduplicates_shifted_match_num(tmp_path: Path) -> None:
+    """Yearly CSVs win over ongoing duplicates even if match_num shifts; empty ongoing OK."""
+    (tmp_path / "atp").mkdir()
+    (tmp_path / "wta").mkdir()
+
+    finalized_row = _make_raw_row(
+        tourney_id="2026-0605",
+        tourney_name="ATP Finals",
+        tourney_date=20261118,
+        match_num=10,
+        round="RR",
+        winner_id="P1",
+        loser_id="P2",
+        w_ace=11,
+        source_file="2026.csv",
+    )
+    # Same match in ongoing_tourneys.csv with shifted match_num=99 and stale ace count
+    dup_ongoing_row = {**finalized_row, "match_num": 99, "w_ace": 99}
+    new_ongoing_row = _make_raw_row(
+        tourney_id="2026-DC-01",
+        tourney_name="Davis Cup Finals: ITA vs AUS",
+        tourney_date=20261128,
+        match_num=1,
+        round="SF",
+        winner_id="P1",
+        loser_id="P2",
+        w_ace=7,
+    )
+
+    pd.DataFrame([finalized_row]).to_csv(tmp_path / "atp" / "2026.csv", index=False)
+    pd.DataFrame([dup_ongoing_row, new_ongoing_row]).to_csv(
+        tmp_path / "atp" / "ongoing_tourneys.csv", index=False
+    )
+    # Header-only WTA ongoing file (0 rows) must validate cleanly without crashing
+    pd.DataFrame(columns=REQUIRED_RAW_COLUMNS).to_csv(
+        tmp_path / "wta" / "wta_ongoing_tourneys.csv", index=False
+    )
+
+    discovered = discover_match_csvs(tmp_path, tours=["ATP", "WTA"], start_year=2026, end_year=2026)
+    assert [(d.tour, d.is_ongoing, d.path.name) for d in discovered] == [
+        ("ATP", False, "2026.csv"),
+        ("ATP", True, "ongoing_tourneys.csv"),
+        ("WTA", True, "wta_ongoing_tourneys.csv"),
+    ]
+
+    raw_df = load_raw_matches(tmp_path, tours=["ATP", "WTA"], start_year=2026, end_year=2026)
+    cleaned = clean_matches(raw_df)
+    assert len(cleaned) == 2
+    finals = cleaned[cleaned["tourney_id"] == "2026-0605"].iloc[0]
+    assert finals["w_ace"] == 11
+    dc = cleaned[cleaned["tourney_id"] == "2026-DC-01"].iloc[0]
+    assert dc["season_year"] == 2026
+
+
+def test_sync_tml_data_downloads_validates_atomic_replaces_and_guards_errors(
+    tmp_path: Path,
+) -> None:
+    """sync_tml_data handles updates, unchanged HEADs, dry-run, empty ongoing, and bad inputs."""
+    (tmp_path / "atp").mkdir()
+    (tmp_path / "wta").mkdir()
+
+    atp_old = pd.DataFrame([_make_raw_row(match_num=1, tourney_date=20261110)])
+    atp_new_bytes = pd.DataFrame(
+        [
+            _make_raw_row(match_num=1, tourney_date=20261110),
+            _make_raw_row(match_num=2, tourney_date=20261116),
+        ]
+    ).to_csv(index=False).encode("utf-8")
+    atp_ongoing_bytes = pd.DataFrame(
+        [_make_raw_row(match_num=1, tourney_id="2026-DC", tourney_date=20261125)]
+    ).to_csv(index=False).encode("utf-8")
+    wta_bytes = pd.DataFrame(
+        [_make_raw_row(tour="WTA", match_num=1, tourney_date=20261115)]
+    ).to_csv(index=False).encode("utf-8")
+    wta_empty_ongoing_bytes = (
+        pd.DataFrame(columns=REQUIRED_RAW_COLUMNS).to_csv(index=False).encode("utf-8")
+    )
+
+    atp_old_bytes = atp_old.to_csv(index=False).encode("utf-8")
+    (tmp_path / "atp" / "2026.csv").write_bytes(atp_old_bytes)
+    (tmp_path / "wta" / "2026_wta.csv").write_bytes(wta_bytes)
+
+    payloads = {
+        "2026.csv": atp_new_bytes,
+        "ongoing_tourneys.csv": atp_ongoing_bytes,
+        "2026_wta.csv": wta_bytes,
+        "wta_ongoing_tourneys.csv": wta_empty_ongoing_bytes,
+    }
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = payloads.get(Path(request.url.path).name)
+        if body is None:
+            return httpx.Response(404)
+        headers = {"Content-Length": str(len(body))}
+        if request.method == "HEAD":
+            return httpx.Response(200, headers=headers)
+        return httpx.Response(200, headers=headers, content=body)
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+
+    dry = sync_tml_data(tmp_path, tours=["ATP", "WTA"], year=2026, dry_run=True, client=client)
+    assert [r.status for r in dry] == [
+        "dry_run_update",
+        "dry_run_update",
+        "unchanged",
+        "empty_ongoing",
+    ]
+    assert (tmp_path / "atp" / "2026.csv").read_bytes() == atp_old_bytes
+    assert not (tmp_path / "atp" / "ongoing_tourneys.csv").exists()
+
+    applied = sync_tml_data(tmp_path, tours=["ATP", "WTA"], year=2026, dry_run=False, client=client)
+    assert [r.status for r in applied] == ["updated", "updated", "unchanged", "empty_ongoing"]
+    assert [(r.old_rows, r.new_rows) for r in applied] == [(1, 2), (0, 1), (1, 1), (0, 0)]
+    assert (tmp_path / "atp" / "2026.csv").read_bytes() == atp_new_bytes
+
+    # Second run is a clean idempotent no-op
+    second = sync_tml_data(tmp_path, tours=["ATP", "WTA"], year=2026, dry_run=False, client=client)
+    assert [r.status for r in second] == ["unchanged", "unchanged", "unchanged", "unchanged"]
+
+    # Guardrails: truncated yearly file & HTML page must raise and keep disk intact
+    payloads["2026.csv"] = atp_old_bytes  # 1 row < 2 existing rows
+    with pytest.raises(ValueError, match="smaller yearly file"):
+        sync_tml_data(tmp_path, tours=["ATP"], year=2026, include_ongoing=False, client=client)
+    assert (tmp_path / "atp" / "2026.csv").read_bytes() == atp_new_bytes
+    assert not (tmp_path / "atp" / "2026.csv.tmp").exists()
+
+    payloads["2026.csv"] = b"<!DOCTYPE html><html><body>502</body></html>"
+    with pytest.raises(ValueError, match="HTML"):
+        sync_tml_data(
+            tmp_path, tours=["ATP"], year=2026, include_ongoing=False, force=True, client=client
+        )
+    assert (tmp_path / "atp" / "2026.csv").read_bytes() == atp_new_bytes

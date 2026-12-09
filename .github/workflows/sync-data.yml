@@ -1,0 +1,60 @@
+name: Sync TML Match Data
+
+on:
+  workflow_dispatch:
+
+jobs:
+  sync-and-build-live-context:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install runtime package
+        run: |
+          test -f README.md || touch README.md
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Restore cached historical TML raw CSVs
+        uses: actions/cache@v4
+        with:
+          path: data/raw
+          key: tml-raw-2013-2026-v1-${{ github.run_id }}
+          restore-keys: |
+            tml-raw-2013-2026-v1-
+
+      - name: Bootstrap historical raw CSVs (2013-2026) if missing
+        run: |
+          python - <<'EOF'
+          from pathlib import Path
+          from tennis_fair_pricer.data import sync_tml_data
+
+          raw_dir = Path("data/raw")
+          for yr in range(2013, 2027):
+              atp_missing = not (raw_dir / "atp" / f"{yr}.csv").is_file()
+              wta_missing = not (raw_dir / "wta" / f"{yr}_wta.csv").is_file()
+              tours = (["ATP"] if atp_missing else []) + (["WTA"] if wta_missing else [])
+              if tours:
+                  print(f"Bootstrapping {yr}: tours={tours}")
+                  sync_tml_data(raw_dir=raw_dir, tours=tours, year=yr, include_ongoing=False)
+          EOF
+
+      - name: Sync 2027 + ongoing and rebuild live context
+        run: tennis-pricer sync-data
+
+      - name: Upload refreshed live artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tennis-live-context
+          path: |
+            data/artifacts/live_context.joblib
+            data/processed/matches_silver.parquet
+          retention-days: 14
