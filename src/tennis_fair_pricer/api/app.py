@@ -218,6 +218,7 @@ def create_app(
                 indoor=request.indoor,
                 round_name=request.round_name,
                 ml_odds=ml_odds,
+                best_of=request.best_of,
                 ladder_steps=cfg.pricing.ladder_steps,
                 margin=request.margin,
                 margin_method=request.margin_method,

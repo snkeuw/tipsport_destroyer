@@ -19,12 +19,12 @@ from tennis_fair_pricer.models.calibration import (
     sample_beta_binomial,
 )
 from tennis_fair_pricer.models.rate_models import TourRateModelBundle
-from tennis_fair_pricer.models.simulator import simulate_bo3_matches
+from tennis_fair_pricer.models.simulator import simulate_bo3_matches, simulate_matches
 
 
 @dataclass
 class MatchDistribution:
-    """Coherent joint and marginal count distributions for a single BO3 match."""
+    """Coherent joint and marginal count distributions for a single BO3/BO5 match."""
 
     tour: str
     p_spw_a: float
@@ -48,6 +48,8 @@ class MatchDistribution:
     pmf_df_a: np.ndarray
     pmf_df_b: np.ndarray
     pmf_df_total: np.ndarray
+    best_of: int = 3
+    prob_deciding_set: float = 0.0
 
 
 @lru_cache(maxsize=16)
@@ -90,8 +92,8 @@ def rao_blackwell_bb_pmf(
     ns = unique_n.astype(np.float64)[None, :]
     valid = ks <= ns
     k_safe = np.where(valid, ks, 0.0)
-    if max_u <= 250:
-        comb_slice = _get_log_comb_table(max_k, 250)[:, unique_n]
+    if max_u <= 350:
+        comb_slice = _get_log_comb_table(max_k, 350)[:, unique_n]
     else:
         comb_slice = np.where(
             valid,
@@ -346,6 +348,7 @@ class StructuralPricerModel:
         ml_odds: tuple[float, float] | None,
         day_std: float,
         margin_method: Literal["proportional", "power"],
+        best_of: Literal[3, 5] = 3,
     ) -> tuple[float, float, bool]:
         """Calibrate ``p_spw`` to Moneyline odds when valid ``(> 1.0)`` odds are supplied."""
         if ml_odds is None:
@@ -361,6 +364,7 @@ class StructuralPricerModel:
             min_prob=self.min_serve_prob,
             max_prob=self.max_serve_prob,
             spw_day_std=day_std,
+            best_of=best_of,
         )
         return pa, pb, True
 
@@ -371,10 +375,21 @@ class StructuralPricerModel:
         seed: int = 42,
         ml_odds: tuple[float, float] | None = None,
         margin_method: Literal["proportional", "power"] = "power",
-        max_k_player: int = 50,
-        max_k_total: int = 85,
+        best_of: Literal[3, 5] = 3,
+        max_k_player: int | None = None,
+        max_k_total: int | None = None,
     ) -> MatchDistribution:
-        """Predict full coherent joint and marginal distributions for one BO3 match."""
+        """Predict full coherent joint and marginal distributions for one BO3 or BO5 match."""
+        if best_of not in (3, 5):
+            raise ValueError(f"best_of must be 3 or 5, got {best_of}")
+
+        eff_max_k_player = (
+            max_k_player if max_k_player is not None else (85 if best_of == 5 else 50)
+        )
+        eff_max_k_total = (
+            max_k_total if max_k_total is not None else (140 if best_of == 5 else 85)
+        )
+
         if isinstance(match_row, dict):
             row_df = pd.DataFrame([match_row])
         elif isinstance(match_row, pd.Series):
@@ -398,12 +413,13 @@ class StructuralPricerModel:
 
         day_std = self._get_spw_day_std(tour, surface)
         p_spw_a, p_spw_b, market_calibrated = self._maybe_calibrate_spw(
-            p_spw_a, p_spw_b, ml_odds, day_std=day_std, margin_method=margin_method
+            p_spw_a, p_spw_b, ml_odds, day_std=day_std, margin_method=margin_method, best_of=best_of
         )
 
-        sim = simulate_bo3_matches(
+        sim = simulate_matches(
             p_spw_a,
             p_spw_b,
+            best_of=best_of,
             n_paths=n_paths,
             seed=seed,
             spw_day_std=day_std,
@@ -419,16 +435,16 @@ class StructuralPricerModel:
         df_a = sample_beta_binomial(rng, sim.svpt_a, p_df_a, k_df)
         df_b = sample_beta_binomial(rng, sim.svpt_b, p_df_b, k_df)
 
-        pmf_ace_a = rao_blackwell_bb_pmf(sim.svpt_a, p_ace_a, k_ace, max_k_player)
-        pmf_ace_b = rao_blackwell_bb_pmf(sim.svpt_b, p_ace_b, k_ace, max_k_player)
-        pmf_df_a = rao_blackwell_bb_pmf(sim.svpt_a, p_df_a, k_df, max_k_player)
-        pmf_df_b = rao_blackwell_bb_pmf(sim.svpt_b, p_df_b, k_df, max_k_player)
+        pmf_ace_a = rao_blackwell_bb_pmf(sim.svpt_a, p_ace_a, k_ace, eff_max_k_player)
+        pmf_ace_b = rao_blackwell_bb_pmf(sim.svpt_b, p_ace_b, k_ace, eff_max_k_player)
+        pmf_df_a = rao_blackwell_bb_pmf(sim.svpt_a, p_df_a, k_df, eff_max_k_player)
+        pmf_df_b = rao_blackwell_bb_pmf(sim.svpt_b, p_df_b, k_df, eff_max_k_player)
 
         pmf_ace_total = _correlated_total_pmf(
-            rng, sim.svpt_a, sim.svpt_b, p_ace_a, p_ace_b, k_ace, max_k_total, draws_per_path=4
+            rng, sim.svpt_a, sim.svpt_b, p_ace_a, p_ace_b, k_ace, eff_max_k_total, draws_per_path=4
         )
         pmf_df_total = _correlated_total_pmf(
-            rng, sim.svpt_a, sim.svpt_b, p_df_a, p_df_b, k_df, max_k_total, draws_per_path=4
+            rng, sim.svpt_a, sim.svpt_b, p_df_a, p_df_b, k_df, eff_max_k_total, draws_per_path=4
         )
 
         return MatchDistribution(
@@ -454,6 +470,8 @@ class StructuralPricerModel:
             pmf_df_a=pmf_df_a,
             pmf_df_b=pmf_df_b,
             pmf_df_total=pmf_df_total,
+            best_of=best_of,
+            prob_deciding_set=sim.prob_deciding_set,
         )
 
     def predict_batch_pmfs(

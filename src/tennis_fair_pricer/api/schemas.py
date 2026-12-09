@@ -57,6 +57,7 @@ class PriceRequest(BaseModel):
     surface: Literal["Hard", "Clay", "Grass"] = "Hard"
     tourney_name: str = "Tour Event"
     indoor: Literal["O", "I"] = "O"
+    best_of: Literal[3, 5] = 3
     round_name: Literal["R128", "R64", "R32", "R16", "QF", "SF", "F", "RR"] = "R32"
     ml_odds_a: float | None = Field(default=None, gt=1.0)
     ml_odds_b: float | None = Field(default=None, gt=1.0)

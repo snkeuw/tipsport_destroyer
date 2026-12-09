@@ -1,8 +1,10 @@
 """Live pre-match feature context for pricing upcoming ATP & WTA BO3 matches."""
 
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import joblib
 import pandas as pd
@@ -37,6 +39,56 @@ class PlayerMeta:
     matches_played: int
 
 
+@dataclass
+class TourneyMeta:
+    """Latest known tournament metadata from historical tour-level matches."""
+
+    name: str
+    surface: str
+    indoor: str
+    tourney_tier: str
+    draw_size: float
+    last_match_date: pd.Timestamp
+    best_of: int = 3
+
+
+_VALID_PRICING_SURFACES = frozenset({"Hard", "Clay", "Grass"})
+_VALID_PRICING_INDOOR = frozenset({"O", "I"})
+_TEAM_CUP_TIE_RE = re.compile(
+    r"\b(davis cup|fed cup|bjk cup|billie jean king cup)\b", re.IGNORECASE
+)
+
+
+def _is_team_cup_tie(tourney_name: str) -> bool:
+    """Return True for per-tie national team cup entries excluded from UI dropdowns."""
+    return bool(_TEAM_CUP_TIE_RE.search(tourney_name))
+
+
+def _resolve_tourney_surface_indoor(
+    raw_surface: str,
+    raw_indoor: str,
+    prev: TourneyMeta | None,
+) -> tuple[str, str]:
+    """Resolve tournament surface and indoor flag with fallback to prior edition."""
+    if raw_surface == "Carpet":
+        surface = "Hard"
+    elif raw_surface in _VALID_PRICING_SURFACES:
+        surface = raw_surface
+    else:
+        surface = prev.surface if prev is not None else "Hard"
+
+    if raw_indoor in _VALID_PRICING_INDOOR:
+        indoor = raw_indoor
+    elif raw_surface == "Carpet":
+        indoor = "I"
+    elif prev is not None and prev.surface == surface:
+        indoor = prev.indoor
+    else:
+        indoor = "O"
+
+    return surface, indoor
+
+
 class LiveFeatureContext:
     """Stateful pre-match feature builder for upcoming matches using end-of-history state."""
 
@@ -49,6 +101,7 @@ class LiveFeatureContext:
         tourneys_by_tour: dict[str, list[str]],
         as_of_date: pd.Timestamp,
         features_cfg: FeaturesConfig,
+        tourney_meta: dict[tuple[str, str], TourneyMeta] | None = None,
     ) -> None:
         self.elo_tracker = elo_tracker
         self.rate_tracker = rate_tracker
@@ -57,6 +110,7 @@ class LiveFeatureContext:
         self.tourneys_by_tour = tourneys_by_tour
         self.as_of_date = as_of_date
         self.features_cfg = features_cfg
+        self.tourney_meta = {} if tourney_meta is None else tourney_meta
 
     @classmethod
     def from_silver_df(
@@ -76,6 +130,7 @@ class LiveFeatureContext:
         elo_tracker, rate_tracker, court_tracker = _init_trackers(cfg)
         player_meta: dict[tuple[str, str], PlayerMeta] = {}
         tourney_sets: dict[str, set[str]] = {}
+        tourney_meta: dict[tuple[str, str], TourneyMeta] = {}
 
         for rec in ordered.itertuples(index=False):
             tour = str(rec.tour)
@@ -83,8 +138,42 @@ class LiveFeatureContext:
             w_id = str(rec.winner_id)
             l_id = str(rec.loser_id)
 
-            if tourney_name:
+            if tourney_name and not _is_team_cup_tie(tourney_name):
                 tourney_sets.setdefault(tour, set()).add(tourney_name)
+                prev_t = tourney_meta.get((tour, tourney_name))
+                t_surface, t_indoor = _resolve_tourney_surface_indoor(
+                    str(rec.surface), str(rec.indoor), prev_t
+                )
+                raw_draw = _safe_float(getattr(rec, "draw_size", float("nan")))
+                t_draw = (
+                    raw_draw
+                    if (not math.isnan(raw_draw) and raw_draw > 0.0)
+                    else (prev_t.draw_size if prev_t is not None else 32.0)
+                )
+                raw_tier = str(getattr(rec, "tourney_tier", "") or "")
+                t_tier = (
+                    raw_tier
+                    if raw_tier
+                    else (prev_t.tourney_tier if prev_t is not None else "tier_250")
+                )
+                raw_best_of = getattr(rec, "best_of", None)
+                if tour == "WTA":
+                    t_best_of = 3
+                elif pd.notna(raw_best_of) and int(raw_best_of) == 5:
+                    t_best_of = 5
+                elif pd.notna(raw_best_of) and int(raw_best_of) == 3:
+                    t_best_of = 3
+                else:
+                    t_best_of = prev_t.best_of if prev_t is not None else 3
+                tourney_meta[(tour, tourney_name)] = TourneyMeta(
+                    name=tourney_name,
+                    surface=t_surface,
+                    indoor=t_indoor,
+                    tourney_tier=t_tier,
+                    draw_size=t_draw,
+                    last_match_date=rec.tourney_date,
+                    best_of=t_best_of,
+                )
 
             for pid, pname, phand, pht, page, prank in (
                 (
@@ -139,7 +228,29 @@ class LiveFeatureContext:
             tourneys_by_tour=tourneys_by_tour,
             as_of_date=as_of_date,
             features_cfg=cfg,
+            tourney_meta=tourney_meta,
         )
+
+    def get_tournament_defaults(
+        self, tour: str, tourney_name: str
+    ) -> tuple[str, str, float, str]:
+        """Return ``(surface, indoor, draw_size, tourney_tier)`` for a known tournament."""
+        meta_map = getattr(self, "tourney_meta", {})
+        meta = meta_map.get((tour.upper(), tourney_name))
+        if meta is None:
+            return ("Hard", "O", 32.0, "tier_250")
+        return (meta.surface, meta.indoor, meta.draw_size, meta.tourney_tier)
+
+    def get_tournament_best_of(self, tour: str, tourney_name: str) -> Literal[3, 5]:
+        """Return default match format (3 or 5 sets) for a tour and tournament."""
+        tour_u = tour.upper()
+        if tour_u != "ATP":
+            return 3
+        meta_map = getattr(self, "tourney_meta", {})
+        meta = meta_map.get((tour_u, tourney_name))
+        if meta is not None and getattr(meta, "best_of", 3) == 5:
+            return 5
+        return 3
 
     def search_players(self, tour: str, query: str = "", limit: int = 20) -> list[PlayerMeta]:
         """Search known players for a tour sorted by recency and matches played."""

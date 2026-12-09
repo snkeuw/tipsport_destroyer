@@ -77,6 +77,31 @@ _SURFACE_NORMALIZATION: dict[str, str] = {
     "carpet": "Carpet",
 }
 
+_TOURNEY_NAME_ALIASES: dict[tuple[str, str], str] = {
+    ("ATP", "tour finals"): "ATP Finals",
+    ("ATP", "atp tour finals"): "ATP Finals",
+    ("ATP", "nextgen finals"): "Next Gen ATP Finals",
+    ("ATP", "next gen finals"): "Next Gen ATP Finals",
+    ("ATP", "shanghai"): "Shanghai Masters",
+    ("ATP", "monte carlo"): "Monte Carlo Masters",
+    ("ATP", "rio de janeiro"): "Rio de Janeiro",
+    ("ATP", "winston salem"): "Winston-Salem",
+    ("ATP", "new york open"): "New York",
+    ("ATP", "atp cup"): "ATP Cup",
+    ("WTA", "prague open"): "Prague",
+    ("WTA", "rosmalen"): "'s-Hertogenbosch",
+    ("WTA", "riyadh finals"): "WTA Finals",
+}
+
+
+def _canonicalize_tourney_names(tours: pd.Series, names: pd.Series) -> pd.Series:
+    """Map known venue/edition spelling variants to canonical tournament names per tour."""
+    mapped = [
+        _TOURNEY_NAME_ALIASES.get((tour, name.lower()), name)
+        for tour, name in zip(tours, names, strict=False)
+    ]
+    return pd.Series(mapped, index=names.index, dtype="object")
+
 
 def _strip_accents(text: str) -> str:
     normalized = unicodedata.normalize("NFKD", text)
@@ -243,7 +268,9 @@ def clean_matches(
 
     df["tour"] = _clean_string_series(df["tour"], default="ATP").str.upper()
     df["tourney_id"] = _clean_string_series(df["tourney_id"])
-    df["tourney_name"] = _clean_string_series(df["tourney_name"])
+    df["tourney_name"] = _canonicalize_tourney_names(
+        df["tour"], _clean_string_series(df["tourney_name"])
+    )
     df["match_num"] = pd.to_numeric(df["match_num"], errors="coerce").fillna(0).astype("int32")
     df["match_id"] = (
         df["tour"] + "_" + df["tourney_id"] + "_" + df["match_num"].astype(str)

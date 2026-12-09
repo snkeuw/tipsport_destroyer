@@ -14,9 +14,11 @@ from tennis_fair_pricer.models import (
     prob_hold_game,
     prob_tiebreak,
     prob_win_bo3,
+    prob_win_bo5,
     prob_win_set,
     sample_beta_binomial,
     simulate_bo3_matches,
+    simulate_matches,
 )
 
 
@@ -114,3 +116,31 @@ def test_day_shock_reduces_three_set_rate_while_preserving_symmetry() -> None:
     assert (sim_shock.mean_svpt_a + sim_shock.mean_svpt_b) < (
         sim_iid.mean_svpt_a + sim_iid.mean_svpt_b
     )
+
+
+def test_markov_and_mc_bo5_convergence_symmetry_and_moneyline_calibration() -> None:
+    """BO5 Markov/MC agrees, boosts favorite edge over BO3, and calibrates Moneyline."""
+    assert prob_win_bo5(0.64, 0.64) == pytest.approx(0.5, abs=1e-12)
+    p_ab = prob_win_bo5(0.68, 0.60)
+    p_ba = prob_win_bo5(0.60, 0.68)
+    assert p_ab + p_ba == pytest.approx(1.0, abs=1e-12)
+    assert p_ab > prob_win_bo3(0.68, 0.60)
+
+    sim_bo3 = simulate_matches(0.65, 0.62, best_of=3, n_paths=30_000, seed=99)
+    sim_bo5 = simulate_matches(0.65, 0.62, best_of=5, n_paths=60_000, seed=99)
+    assert sim_bo5.best_of == 5
+    assert np.all(sim_bo5.n_sets >= 3)
+    assert np.all(sim_bo5.n_sets <= 5)
+
+    exact_bo5 = prob_win_bo5(0.65, 0.62)
+    assert abs(sim_bo5.win_prob_a - exact_bo5) < 0.006
+
+    ratio = (sim_bo5.mean_svpt_a + sim_bo5.mean_svpt_b) / (
+        sim_bo3.mean_svpt_a + sim_bo3.mean_svpt_b
+    )
+    assert 1.4 <= ratio <= 1.7
+
+    cal_bo3_a, cal_bo3_b = calibrate_spw_to_moneyline(0.65, 0.63, 0.75, best_of=3)
+    cal_bo5_a, cal_bo5_b = calibrate_spw_to_moneyline(0.65, 0.63, 0.75, best_of=5)
+    assert prob_win_bo5(cal_bo5_a, cal_bo5_b) == pytest.approx(0.75, abs=1e-6)
+    assert abs(cal_bo5_a - cal_bo5_b) < abs(cal_bo3_a - cal_bo3_b)

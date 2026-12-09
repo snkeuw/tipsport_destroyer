@@ -214,3 +214,38 @@ def test_discover_match_csvs_with_subdirs(tmp_path: Path) -> None:
     found = discover_match_csvs(tmp_path, tours=["ATP", "WTA"], start_year=2025, end_year=2026)
 
     assert [(f.tour, f.season_year) for f in found] == [("ATP", 2025), ("WTA", 2026)]
+
+
+def test_clean_matches_canonicalizes_tournament_aliases() -> None:
+    """Same-venue tournament spelling variants collapse canonically without merging ties."""
+    raw = pd.DataFrame(
+        [
+            _make_raw_row(tour="ATP", match_num=1, tourney_name="Tour Finals"),
+            _make_raw_row(tour="ATP", match_num=2, tourney_name="ATP Tour Finals"),
+            _make_raw_row(tour="ATP", match_num=3, tourney_name="Shanghai"),
+            _make_raw_row(tour="ATP", match_num=4, tourney_name="Monte Carlo"),
+            _make_raw_row(tour="ATP", match_num=5, tourney_name="Rio De Janeiro"),
+            _make_raw_row(tour="ATP", match_num=6, tourney_name="Winston Salem"),
+            _make_raw_row(tour="ATP", match_num=7, tourney_name="NextGen Finals"),
+            _make_raw_row(tour="ATP", match_num=8, tourney_name="Davis Cup G1 PO: BAR vs ECU"),
+            _make_raw_row(tour="WTA", match_num=9, tourney_name="Prague Open"),
+            _make_raw_row(tour="WTA", match_num=10, tourney_name="Rosmalen"),
+            _make_raw_row(tour="WTA", match_num=11, tourney_name="Riyadh Finals"),
+            _make_raw_row(tour="WTA", match_num=12, tourney_name="Cancun Finals"),
+        ]
+    )
+
+    cleaned = clean_matches(raw).set_index("match_num")
+
+    assert cleaned.loc[1, "tourney_name"] == "ATP Finals"
+    assert cleaned.loc[2, "tourney_name"] == "ATP Finals"
+    assert cleaned.loc[3, "tourney_name"] == "Shanghai Masters"
+    assert cleaned.loc[4, "tourney_name"] == "Monte Carlo Masters"
+    assert cleaned.loc[5, "tourney_name"] == "Rio de Janeiro"
+    assert cleaned.loc[6, "tourney_name"] == "Winston-Salem"
+    assert cleaned.loc[7, "tourney_name"] == "Next Gen ATP Finals"
+    assert cleaned.loc[8, "tourney_name"] == "Davis Cup G1 PO: BAR vs ECU"
+    assert cleaned.loc[9, "tourney_name"] == "Prague"
+    assert cleaned.loc[10, "tourney_name"] == "'s-Hertogenbosch"
+    assert cleaned.loc[11, "tourney_name"] == "WTA Finals"
+    assert cleaned.loc[12, "tourney_name"] == "Cancun Finals"

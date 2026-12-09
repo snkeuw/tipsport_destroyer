@@ -1,6 +1,7 @@
 """Streamlit + Plotly interactive dashboard for Fair-Value Pricing & Backtest Diagnostics."""
 
 import json
+from collections.abc import MutableMapping
 from typing import Any
 
 import numpy as np
@@ -246,6 +247,31 @@ def _render_stat_block(block: Any, margin: float, title: str) -> None:
         st.dataframe(pd.DataFrame(hcp_rows), hide_index=True, use_container_width=True)
 
 
+def _sync_tournament_defaults(
+    state: MutableMapping[str, Any],
+    ctx: LiveFeatureContext,
+    tour: str,
+    tourney_name: str,
+) -> tuple[float, str]:
+    """Auto-populate surface, environment, and format on tournament change, keeping edits."""
+    default_surf, default_ind, default_draw, default_tier = ctx.get_tournament_defaults(
+        tour, tourney_name
+    )
+    default_best_of = ctx.get_tournament_best_of(tour, tourney_name)
+    selection_key = (tour.upper(), tourney_name)
+    if (
+        state.get("_pricer_last_tourney_key") != selection_key
+        or "pricer_surface" not in state
+        or "pricer_indoor" not in state
+        or "pricer_best_of" not in state
+    ):
+        state["pricer_surface"] = default_surf
+        state["pricer_indoor"] = default_ind
+        state["pricer_best_of"] = default_best_of
+        state["_pricer_last_tourney_key"] = selection_key
+    return default_draw, default_tier
+
+
 def _render_pricer_tab(
     cfg: AppConfig,
     model: StructuralPricerModel,
@@ -269,13 +295,23 @@ def _render_pricer_tab(
     player_a = col_pa.selectbox("Player A", names, index=idx_a)
     player_b = col_pb.selectbox("Player B", names, index=idx_b)
 
-    col_trn, col_surf, col_ind, col_rnd = st.columns([2, 1, 1, 1])
+    col_trn, col_surf, col_ind, col_bo, col_rnd = st.columns([2, 1, 0.9, 0.9, 0.9])
     tourney_choices = ["Tour Event"] + ctx.tourneys_by_tour.get(tour, [])
     default_trn = "Miami Masters" if tour == "ATP" else "Madrid"
     idx_trn = tourney_choices.index(default_trn) if default_trn in tourney_choices else 0
-    tourney_name = col_trn.selectbox("Tournament", tourney_choices, index=idx_trn)
-    surface = col_surf.selectbox("Surface", ["Hard", "Clay", "Grass"], index=0)
-    indoor = col_ind.selectbox("Environment", ["O", "I"], index=0)
+    tourney_name = col_trn.selectbox(
+        "Tournament", tourney_choices, index=idx_trn, key=f"pricer_tourney_{tour}"
+    )
+    default_draw, default_tier = _sync_tournament_defaults(
+        st.session_state, ctx, tour, tourney_name
+    )
+    surface = col_surf.selectbox("Surface", ["Hard", "Clay", "Grass"], key="pricer_surface")
+    indoor = col_ind.selectbox("Environment", ["O", "I"], key="pricer_indoor")
+    if tour == "WTA":
+        col_ind.caption("WTA uses 3-surface mode")
+    best_of = col_bo.selectbox(
+        "Format", [3, 5], format_func=lambda b: f"BO{b}", key="pricer_best_of"
+    )
     round_name = col_rnd.selectbox(
         "Round", ["R128", "R64", "R32", "R16", "QF", "SF", "F", "RR"], index=2
     )
@@ -302,8 +338,11 @@ def _render_pricer_tab(
         surface=surface,
         tourney_name=tourney_name,
         indoor=indoor,
+        tourney_tier=default_tier,
         round_name=round_name,
+        draw_size=default_draw,
         ml_odds=ml_odds,
+        best_of=best_of,
         ladder_steps=cfg.pricing.ladder_steps,
         margin=margin,
         margin_method=margin_method,  # type: ignore[arg-type]
@@ -313,7 +352,8 @@ def _render_pricer_tab(
 
     st.divider()
     k1, k2, k3, k4, k5 = st.columns(5)
-    k1.metric("Pricing Mode", "Market-Informed" if priced.market_calibrated else "Pure-Stats")
+    mode_label = "Market-Informed" if priced.market_calibrated else "Pure-Stats"
+    k1.metric("Pricing Mode", f"BO{priced.best_of} | {mode_label}")
     k2.metric(f"P({priced.player_a} wins)", f"{priced.sim_win_prob_a:.1%}")
     k3.metric("E[Service Points]", f"{priced.expected_svpt_a:.1f} / {priced.expected_svpt_b:.1f}")
     k4.metric("Main Total Aces", f"{priced.aces.match_total.main_line.line:.1f}")
@@ -383,7 +423,7 @@ def _render_diagnostics_tab(summary: dict[str, Any]) -> None:
 def main() -> None:
     """Entrypoint for the Streamlit application."""
     st.set_page_config(page_title="Tennis Fair-Value Pricer", layout="wide")
-    st.title("Tennis Fair-Value Pricing Engine (ATP & WTA BO3)")
+    st.title("Tennis Fair-Value Pricing Engine (ATP & WTA BO3 / BO5)")
 
     cfg, model, ctx, summary = _load_resources()
     tab_pricer, tab_diag = st.tabs(

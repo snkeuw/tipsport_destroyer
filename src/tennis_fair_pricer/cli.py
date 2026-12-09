@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 from time import perf_counter
-from typing import Annotated
+from typing import Annotated, Literal
 
 import numpy as np
 import pandas as pd
@@ -381,6 +381,13 @@ def price(
     surface: Annotated[str, typer.Option("--surface", help="Surface: Hard, Clay, Grass.")] = "Hard",
     tourney: Annotated[str, typer.Option("--tourney", help="Tournament name.")] = "Tour Event",
     indoor: Annotated[str, typer.Option("--indoor", help="Indoor flag: O or I.")] = "O",
+    best_of: Annotated[
+        int | None,
+        typer.Option(
+            "--best-of",
+            help="Match format: 3 or 5 (auto-detected from tournament if omitted).",
+        ),
+    ] = None,
     round_name: Annotated[str, typer.Option("--round", help="Round (R128..F).")] = "R32",
     ml_a: Annotated[float | None, typer.Option("--ml-a", help="Optional ML odds A.")] = None,
     ml_b: Annotated[float | None, typer.Option("--ml-b", help="Optional ML odds B.")] = None,
@@ -393,12 +400,15 @@ def price(
     n_paths: Annotated[int, typer.Option("--n-paths", help="Monte Carlo paths.")] = 25_000,
     config: ConfigOption = None,
 ) -> None:
-    """Price Aces and Double Faults for an upcoming ATP/WTA BO3 match."""
+    """Price Aces and Double Faults for an upcoming ATP/WTA BO3 or BO5 match."""
     cfg = _load_or_exit(config)
     if not (0.0 <= margin <= cfg.pricing.max_margin):
         typer.echo(
             f"Error: margin must be between 0.0 and {cfg.pricing.max_margin:.2f}.", err=True
         )
+        raise typer.Exit(code=1)
+    if best_of is not None and best_of not in (3, 5):
+        typer.echo("Error: --best-of must be 3 or 5.", err=True)
         raise typer.Exit(code=1)
 
     model_path = cfg.paths.artifacts_dir / MODEL_ARTIFACT_NAME
@@ -407,6 +417,11 @@ def price(
     try:
         model = StructuralPricerModel.load(model_path)
         live_ctx = _load_or_build_live_context(cfg)
+        eff_best_of: Literal[3, 5] = (
+            live_ctx.get_tournament_best_of(tour, tourney)
+            if best_of is None
+            else (5 if best_of == 5 else 3)
+        )
         _, priced = price_upcoming_match(
             model=model,
             live_ctx=live_ctx,
@@ -418,6 +433,7 @@ def price(
             indoor=indoor,
             round_name=round_name,
             ml_odds=ml_odds,
+            best_of=eff_best_of,
             ladder_steps=cfg.pricing.ladder_steps,
             margin=margin,
             margin_method=method,

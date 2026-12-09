@@ -108,6 +108,7 @@ class MatchPricingResult:
     prob_three_sets: float
     aces: StatPricingBlock
     double_faults: StatPricingBlock
+    best_of: int = 3
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize full match pricing result into a JSON-friendly dictionary."""
@@ -236,7 +237,7 @@ def price_head_to_head(
     fair_dnb = [prob_to_fair_odds(p_a_dnb), prob_to_fair_odds(p_b_dnb)]
     odds_dnb = apply_margin([p_a_dnb, p_b_dnb], margin=margin, method=margin_method)
 
-    candidate_h = list(range(-40, 41))
+    candidate_h = list(range(-60, 61))
     probs_cover = [float(np.mean((diff + (h + 0.5)) > 0.0)) for h in candidate_h]
     best_idx = int(np.argmin(np.abs(np.asarray(probs_cover) - 0.5)))
     h_star = candidate_h[best_idx]
@@ -328,6 +329,7 @@ def price_match_distribution(
         prob_three_sets=dist.prob_three_sets,
         aces=aces_block,
         double_faults=df_block,
+        best_of=dist.best_of,
     )
 
 
@@ -346,13 +348,14 @@ def price_upcoming_match(
     match_date: pd.Timestamp | None = None,
     allow_unknown: bool = False,
     ml_odds: tuple[float, float] | None = None,
+    best_of: Literal[3, 5] = 3,
     ladder_steps: int = 3,
     margin: float = 0.0,
     margin_method: Literal["proportional", "power"] = "power",
     n_paths: int = 25_000,
     seed: int = 42,
 ) -> tuple[MatchDistribution, MatchPricingResult]:
-    """End-to-end helper: build live features, simulate BO3 match, and price all markets."""
+    """End-to-end helper: build live features, simulate BO3/BO5 match, and price all markets."""
     feat_row, meta_a, meta_b = live_ctx.build_upcoming_match_row(
         tour=tour,
         player_a=player_a,
@@ -372,6 +375,7 @@ def price_upcoming_match(
         seed=seed,
         ml_odds=ml_odds,
         margin_method=margin_method,
+        best_of=best_of,
     )
     priced = price_match_distribution(
         dist=dist,
@@ -416,7 +420,10 @@ def format_pricing_report(result: MatchPricingResult) -> str:
     )
     out: list[str] = [
         "=" * 78,
-        f" {result.tour} BO3 FAIR-VALUE PRICING: {result.player_a} vs {result.player_b}",
+        (
+            f" {result.tour} BO{result.best_of} FAIR-VALUE PRICING: "
+            f"{result.player_a} vs {result.player_b}"
+        ),
         f" Context: {result.tourney_name} | {result.surface} ({result.indoor}) | "
         f"Mode: {mode} | Margin: {margin_txt}",
         f" Rates: spw=({result.p_spw_a:.3f}, {result.p_spw_b:.3f}) | "

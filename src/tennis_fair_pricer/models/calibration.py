@@ -8,7 +8,7 @@ from scipy.optimize import brentq, minimize_scalar
 from scipy.special import betaln, gammaln
 from scipy.stats import binom
 
-from tennis_fair_pricer.models.simulator import prob_win_bo3_with_day_shock
+from tennis_fair_pricer.models.simulator import prob_win_match_with_day_shock
 
 
 def devig_two_way_odds(
@@ -47,8 +47,9 @@ def calibrate_spw_to_moneyline(
     min_prob: float = 0.35,
     max_prob: float = 0.85,
     spw_day_std: float = 0.0,
+    best_of: Literal[3, 5] = 3,
 ) -> tuple[float, float]:
-    """Shift serve-point win probabilities symmetrically so Markov BO3 matches market prob."""
+    """Shift serve-point win probabilities symmetrically so Markov win prob matches market."""
     if not (0.001 < target_win_prob_a < 0.999):
         raise ValueError(f"target_win_prob_a must be in (0.001, 0.999), got {target_win_prob_a}")
     if not (0.0 < min_prob < max_prob < 1.0):
@@ -65,8 +66,13 @@ def calibrate_spw_to_moneyline(
     def _objective(delta: float) -> float:
         pa, pb = _shifted(delta)
         return (
-            prob_win_bo3_with_day_shock(
-                pa, pb, spw_day_std=spw_day_std, min_prob=min_prob, max_prob=max_prob
+            prob_win_match_with_day_shock(
+                pa,
+                pb,
+                best_of=best_of,
+                spw_day_std=spw_day_std,
+                min_prob=min_prob,
+                max_prob=max_prob,
             )
             - target_win_prob_a
         )

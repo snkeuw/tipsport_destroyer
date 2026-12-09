@@ -23,12 +23,17 @@ from tennis_fair_pricer.models.rate_models import (
 )
 from tennis_fair_pricer.models.simulator import (
     Bo3SimulationResult,
+    MatchSimulationResult,
     prob_hold_game,
     prob_tiebreak,
     prob_win_bo3,
     prob_win_bo3_with_day_shock,
+    prob_win_bo5,
+    prob_win_match,
+    prob_win_match_with_day_shock,
     prob_win_set,
     simulate_bo3_matches,
+    simulate_matches,
 )
 from tennis_fair_pricer.models.structural import (
     MatchDistribution,
@@ -41,6 +46,7 @@ __all__ = [
     "DirectLightGBMBaseline",
     "HistoricalPoissonBaseline",
     "MatchDistribution",
+    "MatchSimulationResult",
     "RATE_FEATURE_COLS",
     "StructuralPricerModel",
     "TourRateModelBundle",
@@ -57,9 +63,13 @@ __all__ = [
     "prob_tiebreak",
     "prob_win_bo3",
     "prob_win_bo3_with_day_shock",
+    "prob_win_bo5",
+    "prob_win_match",
+    "prob_win_match_with_day_shock",
     "prob_win_set",
     "rao_blackwell_bb_pmf",
     "sample_beta_binomial",
     "simulate_bo3_matches",
+    "simulate_matches",
     "stack_server_returner",
 ]
